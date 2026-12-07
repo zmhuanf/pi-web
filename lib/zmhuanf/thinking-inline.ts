@@ -18,7 +18,7 @@ function hasThinkingContent(entry: SessionEntry): boolean {
 // 选取应保留内联思考的 entry 集合
 // loadSession 后变 deferred 会重新加载，内容瞬时清空导致高度突变往上跳
 // 内联最后一条锚点之后的带思考 assistant 即可根治；无锚点时回退到最后一条带思考的
-export function selectInlineThinkingEntries(entries: SessionEntry[]): Set<SessionEntry> {
+export function selectInlineThinkingEntries(entries: readonly SessionEntry[]): Set<SessionEntry> {
   const lastAnchorIdx = entries.findLastIndex(isAnchorEntry);
   if (lastAnchorIdx === -1) {
     const fallback = entries.findLast(hasThinkingContent);
