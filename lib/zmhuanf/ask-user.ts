@@ -91,8 +91,13 @@ function parseBatchAnswers(value: string, questions: AskUserQuestion[]): AskUser
   });
 }
 
+export interface AskUserExtensionOptions {
+  /** pi-web 承载界面：为此把 ctx.mode 报成 tui，批量面板只能靠这个标志选择 */
+  webUi?: boolean;
+}
+
 /** 注册统一使用问题列表并等待整组回答的提问工具 */
-export function createAskUserExtension(): InlineExtension {
+export function createAskUserExtension({ webUi = false }: AskUserExtensionOptions = {}): InlineExtension {
   return {
     name: "zmhuanf-ask-user",
     factory(pi) {
@@ -112,7 +117,7 @@ export function createAskUserExtension(): InlineExtension {
           if (Object.keys(params).some((key) => key !== "questions")) throw new Error("Only questions is accepted");
           const questions = params.questions.map(normalizeAskUserQuestion);
           let answers: AskUserAnswer[];
-          if (ctx.mode === "rpc") {
+          if (webUi || ctx.mode === "rpc") {
             const value = await ctx.ui.input(`${ASK_USER_TITLE_PREFIX}${questions.length} 个问题`, `${ASK_USER_BATCH_PREFIX}${JSON.stringify(questions)}`, { signal });
             signal?.throwIfAborted();
             if (value === undefined) throw new Error("Question batch was cancelled");

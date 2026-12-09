@@ -880,7 +880,7 @@ export async function startRpcSession(
             extensionFactories: [
               llamaCppExtension,
               ...(builtins?.extensions ?? []),
-              ...(!sideChatTools ? [createAskUserExtension()] : []),
+              ...(!sideChatTools ? [createAskUserExtension({ webUi: true })] : []),
               createReadOnlyMcpPolicyExtension(),
               ...(sideChatTools
                 ? [createSideChatToolPolicyExtension(resolveShellTools(
