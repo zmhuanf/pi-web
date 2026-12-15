@@ -26,9 +26,9 @@ export function sshSelection(): SshSelection | null {
   return selection;
 }
 
-/** 从远端清单同步选中项，会话创建前调用一次，之后 isSshSession 读到的就是它 */
-export function syncSshSelection(): SshSelection | null {
-  const server = readSelectedServer();
+/** 从远端清单同步选中项，会话创建前调用一次，之后 isSshSession 读到的就是它；给 sessionId 则按本会话的选择 */
+export function syncSshSelection(sessionId?: string): SshSelection | null {
+  const server = readSelectedServer(undefined, sessionId);
   setSshSelection(server
     ? { remote: remoteLogin(server), shell: server.osType === "windows" ? "powershell" : "bash" }
     : null);

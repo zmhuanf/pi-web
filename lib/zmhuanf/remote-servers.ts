@@ -124,11 +124,10 @@ export function writeRemoteConfig(config: RemoteConfig, agentDir?: string): Remo
   return normalized;
 }
 
-/** 当前会话要连的服务器：会话自己的选择优先，没有才用全局选中项 */
+/** 当前会话要连的服务器：有会话上下文就只认自己的记录，没记录就是本地，不跟全局变动 */
 export function readSelectedServer(agentDir?: string, sessionId?: string): RemoteServer | null {
   const config = readRemoteConfig(agentDir);
-  const own = sessionId ? readSessionChoice(sessionId, agentDir) : undefined;
-  const id = own === undefined ? config.selectedId : own;
+  const id = sessionId ? (readSessionChoice(sessionId, agentDir) ?? null) : config.selectedId;
   return config.servers.find((server) => server.id === id) ?? null;
 }
 

@@ -76,7 +76,10 @@ export function RemoteSwitcher({ sessionId }: { sessionId?: string | null }) {
   const servers = snapshot?.config.servers ?? [];
   if (servers.length === 0) return null;
 
-  const value = choice?.hasChoice ? (choice.serverId ?? "") : (snapshot?.config.selectedId ?? "");
+  // 会话里没记录就是本地；新建会话页显示全局设定，新会话会继承它
+  const value = choice?.hasChoice
+    ? (choice.serverId ?? "")
+    : sessionId ? "" : (snapshot?.config.selectedId ?? "");
   return (
     <label
       title={sessionId ? "本会话连哪台电脑" : "新会话默认连哪台电脑"}
@@ -101,8 +104,9 @@ export function RemoteSwitcher({ sessionId }: { sessionId?: string | null }) {
         disabled={busy}
         onChange={(event) => void change(event.target.value)}
         style={{
-          background: "none", border: "none", cursor: "pointer",
-          color: value ? "var(--text)" : "var(--text-muted)",
+          appearance: "none", WebkitAppearance: "none",
+          background: "transparent", border: 0, padding: 0, margin: 0, outline: "none",
+          cursor: "pointer", color: value ? "var(--text)" : "var(--text-muted)",
           fontSize: 11, maxWidth: 140,
         }}
       >
@@ -111,6 +115,13 @@ export function RemoteSwitcher({ sessionId }: { sessionId?: string | null }) {
           <option key={server.id} value={server.id}>{server.name}</option>
         ))}
       </select>
+      <svg
+        width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"
+        strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+        style={{ color: "var(--text-dim)", flexShrink: 0 }}
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>
     </label>
   );
 }

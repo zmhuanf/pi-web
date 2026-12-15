@@ -158,10 +158,11 @@ function readSessionServerId(sessionId?: string): string | null | undefined {
 	}
 }
 
-/** 本会话要连的那台：会话选择优先，没记录才用全局选中项 */
+/** 本会话要连的那台：有会话上下文就只认自己的记录，没记录就是本地，不跟全局变动 */
 function currentConfigured(sessionId?: string): ConfiguredRemote | null {
+	if (!sessionId) return readConfiguredRemote();
 	const own = readSessionServerId(sessionId);
-	return own === undefined ? readConfiguredRemote() : readConfiguredRemote(own);
+	return own === undefined ? null : readConfiguredRemote(own);
 }
 
 // PowerShell 脚本统一前缀：UTF-8 输出，抑制进度流（进度会以 CLIXML 混进 stderr）
