@@ -52,8 +52,6 @@ import { createExactSystemPromptExtension } from "./exact-system-prompt";
 import { prepareGitBranchSource } from "./extension-frame";
 import { createAskUserExtension } from "./zmhuanf/ask-user";
 import { syncSshSelection } from "./zmhuanf/ssh-session";
-import { readRemoteConfig } from "./zmhuanf/remote-servers";
-import { readSessionChoice, writeSessionChoice } from "./zmhuanf/remote-sessions";
 import {
   createPiWebBuiltinExtensions,
   createSideChatBuiltinExtensions,
@@ -1042,9 +1040,6 @@ export async function startRpcSession(
     });
 
     // 新会话把当时的远端选择固定成自己的：之后改全局只影响新建的会话，已开的会话不变
-    if (!subagentResources && !sideChatTools && !inner.sessionFile && readSessionChoice(inner.sessionId) === undefined) {
-      writeSessionChoice(inner.sessionId, readRemoteConfig().selectedId);
-    }
     // 工具名（bash/powershell）跟同一个会话选择走
     syncSshSelection(inner.sessionId);
 

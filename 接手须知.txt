@@ -1,4 +1,4 @@
-pi-plugin/ 是插件源码，install.bat 复制到 %USERPROFILE%\.pi\agent\extensions；该目录无 node_modules 解析链，扩展内 import 第三方包需另解依赖位置
+pi-plugin/ 是插件源码，install.bat 复制到 %USERPROFILE%\.pi\agent\extensions；改完不复制过去跑的仍是旧版（重启也没用），排查前先比哈希；该目录无 node_modules 解析链，扩展内 import 第三方包需另解依赖位置
 pi-plugin/ 的 ts 由 pi 扩展运行时执行，不在本工程：tsconfig.json exclude 与 eslint.config.mjs ignores 已排除它，改完 tsc --noEmit 不会检查它，必须单独跑 node_modules/.bin/tsc --noEmit --skipLibCheck --target es2022 --module esnext --moduleResolution bundler pi-plugin/ssh.ts 看有无 Cannot find name（其余报警是该文件缺上下文的老噪音）
 系统提示词由 pi-plugin/SYSTEM.md 装到 %USERPROFILE%\.pi\agent\SYSTEM.md，替换 pi 默认提示词（preamble/tools/rules/docs 段不再生成，skills/cwd/项目指令/MCP 段照旧）；删该文件即回退默认，替换时旧版存为 SYSTEM.md.bak
 本仓库 = 上游 agegr/pi-web + 本地定制，origin 为 zmhuanf/pi-web；唯一目标是 git diff 上游行数最少：定制只放 lib|components|bin/zmhuanf/，上游文件只许 import + 1-2 行桥接，禁止删改上游代码与测试，本地定制测试经用户同意可调整，改完自查无多余删除

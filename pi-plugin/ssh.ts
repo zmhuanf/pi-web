@@ -165,6 +165,40 @@ function currentConfigured(sessionId?: string): ConfiguredRemote | null {
 	return own === undefined ? null : readConfiguredRemote(own);
 }
 
+/** Settings › Remote 里的全局选中项 */
+function globalSelectedId(): string | null {
+	try {
+		const file = path.join(getAgentDir(), "pi-web-remote.json");
+		const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as { selectedId?: unknown };
+		return typeof raw.selectedId === "string" && raw.selectedId ? raw.selectedId : null;
+	} catch {
+		return null;
+	}
+}
+
+function writeSessionChoice(sessionId: string, serverId: string | null): void {
+	try {
+		const file = path.join(getAgentDir(), "pi-web-remote-sessions.json");
+		let all: Record<string, unknown> = {};
+		try {
+			all = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as Record<string, unknown>;
+		} catch {
+			// 文件不存在或损坏时重建
+		}
+		all[sessionId] = serverId;
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, `${JSON.stringify(all, null, 2)}\n`, "utf8");
+	} catch {
+		// 写失败只影响本会话下次读到的回落值，不挡会话启动
+	}
+}
+
+/** 新会话继承全局设定；老会话没有记录就按本地，绝不跟全局变动 */
+function seedSessionChoice(sessionId: string, fresh: boolean): void {
+	if (readSessionServerId(sessionId) !== undefined) return;
+	writeSessionChoice(sessionId, fresh ? globalSelectedId() : null);
+}
+
 // PowerShell 脚本统一前缀：UTF-8 输出，抑制进度流（进度会以 CLIXML 混进 stderr）
 const PS_PREFIX = "$ProgressPreference='SilentlyContinue'\n$ErrorActionPreference='Stop'\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\n";
 
@@ -1756,6 +1790,11 @@ export default function (pi: ExtensionAPI) {
 		sessionCwd = ctx.cwd;
 		sessionCtx = ctx;
 		sessionId = ctx.sessionManager?.getSessionId();
+		// 没有任何消息的会话是刚建的，把当时的全局选择固定给它；有历史的按本地处理
+		if (sessionId) {
+			const entries = ctx.sessionManager?.getEntries() ?? [];
+			seedSessionChoice(sessionId, !entries.some((entry) => (entry as { type?: string }).type === "message"));
+		}
 		const flag = pi.getFlag("ssh");
 		sshFlag = typeof flag === "string" ? flag : undefined;
 		await applySelection(true);
