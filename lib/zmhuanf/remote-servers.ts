@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../is-record";
 import type { RemoteConfig, RemoteOsType, RemoteServer } from "./remote-types";
+import { readSessionChoice } from "./remote-sessions";
 
 // 远端服务器清单：与 YF-deploy 的 servers.json 同构，页面里导入后落到
 // ~/.pi/agent/pi-web-remote.json，pi-plugin/ssh.ts 按同一路径读取选中项
@@ -123,10 +124,12 @@ export function writeRemoteConfig(config: RemoteConfig, agentDir?: string): Remo
   return normalized;
 }
 
-/** 当前选中的服务器；未选时返回 null，表示使用本机 */
-export function readSelectedServer(agentDir?: string): RemoteServer | null {
+/** 当前会话要连的服务器：会话自己的选择优先，没有才用全局选中项 */
+export function readSelectedServer(agentDir?: string, sessionId?: string): RemoteServer | null {
   const config = readRemoteConfig(agentDir);
-  return config.servers.find((server) => server.id === config.selectedId) ?? null;
+  const own = sessionId ? readSessionChoice(sessionId, agentDir) : undefined;
+  const id = own === undefined ? config.selectedId : own;
+  return config.servers.find((server) => server.id === id) ?? null;
 }
 
 /** 页面保存：整份替换，返回规范化后的结果 */

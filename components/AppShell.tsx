@@ -2661,7 +2661,7 @@ export function AppShell() {
               {renderProjectTrustWarning(false)}
               {renderChatToolbarActions(false)}
               {renderFollowButton(false)}
-              <RemoteSwitcher />
+              <RemoteSwitcher sessionId={selectedSession?.id ?? null} />
               {renderDebugButton(false)}
               {renderSessionStatsButton(false)}
             </>

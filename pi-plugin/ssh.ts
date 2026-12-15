@@ -82,8 +82,8 @@ function isPowerShellRemote(): boolean {
 }
 
 /** 设置里把「远端系统」改成另一套时，已连上的会话下一条命令就跟着切，不必重建会话 */
-function syncConfiguredShell(remote: string): void {
-	const configured = readConfiguredRemote();
+function syncConfiguredShell(remote: string, sessionId?: string): void {
+	const configured = currentConfigured(sessionId);
 	if (!configured) return;
 	if (`${configured.username}@${configured.host}` !== remote) return;
 	const auth = currentAuth();
@@ -106,7 +106,8 @@ interface ConfiguredRemote {
 }
 
 // Settings › Remote 写入的清单，选中项决定本会话连哪台；与 lib/zmhuanf/remote-servers.ts 同路径同字段
-function readConfiguredRemote(): ConfiguredRemote | null {
+// serverId 为 undefined 时用全局选中项，null 表示明确用本机
+function readConfiguredRemote(serverId?: string | null): ConfiguredRemote | null {
 	try {
 		const file = path.join(getAgentDir(), "pi-web-remote.json");
 		const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as {
@@ -114,7 +115,9 @@ function readConfiguredRemote(): ConfiguredRemote | null {
 			servers?: unknown[];
 		};
 		const servers = Array.isArray(raw.servers) ? raw.servers : [];
-		const selected = servers.find((item) => (item as { id?: unknown } | null)?.id === raw.selectedId) as ({
+		const target = serverId === undefined ? raw.selectedId : serverId;
+		if (target === null || target === "" || target === undefined) return null;
+		const selected = servers.find((item) => (item as { id?: unknown } | null)?.id === target) as ({
 			username?: unknown;
 			host?: unknown;
 			port?: unknown;
@@ -139,6 +142,26 @@ function readConfiguredRemote(): ConfiguredRemote | null {
 	} catch {
 		return null;
 	}
+}
+
+// 会话级选择：本会话在顶栏指定过就按它，未指定时用全局选中项
+function readSessionServerId(sessionId?: string): string | null | undefined {
+	if (!sessionId) return undefined;
+	try {
+		const file = path.join(getAgentDir(), "pi-web-remote-sessions.json");
+		const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as Record<string, unknown>;
+		const value = raw[sessionId];
+		if (value === null) return null;
+		return typeof value === "string" && value ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 本会话要连的那台：会话选择优先，没记录才用全局选中项 */
+function currentConfigured(sessionId?: string): ConfiguredRemote | null {
+	const own = readSessionServerId(sessionId);
+	return own === undefined ? readConfiguredRemote() : readConfiguredRemote(own);
 }
 
 // PowerShell 脚本统一前缀：UTF-8 输出，抑制进度流（进度会以 CLIXML 混进 stderr）
@@ -1507,7 +1530,7 @@ export default function (pi: ExtensionAPI) {
 
 	// 每次工具执行前重算目标：改设置后下一条命令就按新选择跑，切回本地立即生效
 	const applySelection = async (announce: boolean): Promise<void> => {
-		const configured = readConfiguredRemote();
+		const configured = currentConfigured(sessionId);
 		configuredTarget = Boolean(configured);
 		const arg = configured
 			? `${configured.username}@${configured.host}`
@@ -1524,7 +1547,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		// 同一台机器：只跟随远端系统的改动，不重连、不换 cwd
 		if (resolvedSsh?.remote === remote) {
-			syncConfiguredShell(remote);
+			syncConfiguredShell(remote, sessionId);
 			return;
 		}
 		// 冒号后纯数字视为端口（host:2222），其余视为远程路径（host:/remote/path）
@@ -1724,11 +1747,14 @@ export default function (pi: ExtensionAPI) {
 
 	// Settings › Remote 的选中项优先；没选时退回 --ssh 启动参数（pi-web 经 ssh-launcher 注入 PI_WEB_SSH）
 	let sessionCtx: UiBridge | undefined;
+	// 会话 id 各自一份：远端选择要按会话隔离，不能放进进程级状态
+	let sessionId: string | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
 		// 绑定会话 cwd（pi CLI 下等于进程 cwd，pi-web 下以 ctx.cwd 为准）
 		sessionCwd = ctx.cwd;
 		sessionCtx = ctx;
+		sessionId = ctx.sessionManager?.getSessionId();
 		const flag = pi.getFlag("ssh");
 		sshFlag = typeof flag === "string" ? flag : undefined;
 		await applySelection(true);

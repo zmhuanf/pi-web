@@ -153,8 +153,8 @@ function withReachableExposure(config: Record<string, unknown>, codemodeAvailabl
  * 远端模式下这一轮要注册的服务器：只有选中那台机器的清单，本机的不参与。
  * 没有选中的远端时返回 null，交回本机 mcp.json 那条路。
  */
-export function remoteDesiredServers<T>(agentDir?: string, codemodeAvailable = true): Map<string, T> | null {
-  const server = readSelectedServer(agentDir);
+export function remoteDesiredServers<T>(agentDir?: string, codemodeAvailable = true, sessionId?: string): Map<string, T> | null {
+  const server = readSelectedServer(agentDir, sessionId);
   if (!server) return null;
   const desired = new Map<string, T>();
   for (const [name, raw] of Object.entries(readRemoteMcpServers(server.id, agentDir))) {
@@ -204,8 +204,9 @@ function localEndpoint(url: string): { host: string; port: number } | null {
 export async function applyRemoteMcpTunnels<T extends { config: unknown }>(
   desired: Map<string, T>,
   agentDir?: string,
+  sessionId?: string,
 ): Promise<Map<string, T>> {
-  const server = readSelectedServer(agentDir);
+  const server = readSelectedServer(agentDir, sessionId);
   if (!server || desired.size === 0) return desired;
   const result = new Map<string, T>();
   const rewriting: { name: string; wanted: T; url: string }[] = [];

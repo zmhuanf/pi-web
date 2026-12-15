@@ -2,29 +2,46 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-// 顶部栏快速切换连哪台电脑：只改 selectedId，其余字段由服务端按 id 沿用
+// 顶部栏快速切换连哪台电脑
+// 有当前会话就写会话级（不影响别的会话），没有会话才改全局默认
 
 interface Snapshot {
   config: { selectedId: string | null; servers: { id: string; name: string }[] };
   path: string;
 }
 
-export function RemoteSwitcher() {
+interface Choice {
+  hasChoice: boolean;
+  serverId: string | null;
+}
+
+export function RemoteSwitcher({ sessionId }: { sessionId?: string | null }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [choice, setChoice] = useState<Choice | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
       const response = await fetch("/api/remote");
-      if (response.ok) setSnapshot((await response.json()) as Snapshot);
+      if (!response.ok) return;
+      setSnapshot((await response.json()) as Snapshot);
+      if (!sessionId) {
+        setChoice(null);
+        return;
+      }
+      const own = await fetch(`/api/remote/session?sessionId=${encodeURIComponent(sessionId)}`);
+      if (own.ok) {
+        const body = (await own.json()) as Choice;
+        setChoice({ hasChoice: body.hasChoice === true, serverId: body.serverId ?? null });
+      }
     } catch {
       // 读不到清单时保持顶栏原样，不打扰
     }
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     void load();
-    // 设置页改过清单后切回标签页能跟上
+    // 设置页改过清单、或换了会话时跟上
     const onVisible = () => {
       if (document.visibilityState === "visible") void load();
     };
@@ -36,6 +53,15 @@ export function RemoteSwitcher() {
     if (!snapshot) return;
     setBusy(true);
     try {
+      if (sessionId) {
+        const own = await fetch("/api/remote/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, serverId: id || null }),
+        });
+        if (own.ok) setChoice({ hasChoice: true, serverId: id || null });
+        return;
+      }
       const response = await fetch("/api/remote", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -50,10 +76,10 @@ export function RemoteSwitcher() {
   const servers = snapshot?.config.servers ?? [];
   if (servers.length === 0) return null;
 
-  const remote = snapshot?.config.selectedId != null;
+  const value = choice?.hasChoice ? (choice.serverId ?? "") : (snapshot?.config.selectedId ?? "");
   return (
     <label
-      title="连哪台电脑"
+      title={sessionId ? "本会话连哪台电脑" : "新会话默认连哪台电脑"}
       style={{
         display: "flex", alignItems: "center", justifyContent: "center",
         gap: 6, height: "100%", padding: "0 10px", flexShrink: 0,
@@ -64,19 +90,19 @@ export function RemoteSwitcher() {
       <svg
         width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
         strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
-        style={{ color: remote ? "var(--accent)" : "var(--text-dim)", flexShrink: 0 }}
+        style={{ color: value ? "var(--accent)" : "var(--text-dim)", flexShrink: 0 }}
       >
         <rect x="2" y="3" width="20" height="14" rx="2" />
         <path d="M8 21h8" />
         <path d="M12 17v4" />
       </svg>
       <select
-        value={snapshot?.config.selectedId ?? ""}
+        value={value}
         disabled={busy}
         onChange={(event) => void change(event.target.value)}
         style={{
           background: "none", border: "none", cursor: "pointer",
-          color: remote ? "var(--text)" : "var(--text-muted)",
+          color: value ? "var(--text)" : "var(--text-muted)",
           fontSize: 11, maxWidth: 140,
         }}
       >
