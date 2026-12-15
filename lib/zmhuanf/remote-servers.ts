@@ -27,6 +27,27 @@ function asOsType(value: unknown): RemoteOsType {
   return asText(value).toLowerCase().startsWith("win") ? "windows" : "linux";
 }
 
+/** 路径候选：去空去重，保持输入顺序 */
+function asPathList(value: unknown): string[] {
+  const list = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+  const result: string[] = [];
+  for (const item of list) {
+    const text = asText(item);
+    if (text && !result.includes(text)) result.push(text);
+  }
+  return result;
+}
+
+/** 认同一台机器的兵据：id 变了也能认出是同一台 */
+function addressOf(server: Pick<RemoteServer, "username" | "host" | "port">): string {
+  return `${server.username}@${server.host}:${server.port}`;
+}
+
+/** 当前路径必须出现在候选里，否则下拉框选不中它 */
+function withWorkPath(workPath: string, workPaths: string[]): { workPath: string; workPaths: string[] } {
+  return workPath && !workPaths.includes(workPath) ? { workPath, workPaths: [workPath, ...workPaths] } : { workPath, workPaths };
+}
+
 /** 解析一台服务器的输入；缺 host 或用户名时返回 null，调用方跳过该项 */
 export function normalizeServer(raw: unknown, fallbackId?: string): RemoteServer | null {
   if (!isRecord(raw)) return null;
@@ -43,12 +64,14 @@ export function normalizeServer(raw: unknown, fallbackId?: string): RemoteServer
     keyFile: asText(raw.keyFile ?? raw.key_file),
     keyPassphrase: asText(raw.keyPassphrase ?? raw.key_passphrase),
     osType: asOsType(raw.osType ?? raw.os_type),
+    ...withWorkPath(asText(raw.workPath ?? raw.work_path), asPathList(raw.workPaths ?? raw.work_paths)),
   };
 }
 
 /** 页面保存的整份清单；密码留空表示沿用同 id 已存的密码，除非显式清空 */
 export function normalizeConfig(raw: unknown, existing: RemoteConfig = { selectedId: null, servers: [] }): RemoteConfig {
-  const stored = new Map(existing.servers.map((server) => [server.id, server]));
+  const byId = new Map(existing.servers.map((server) => [server.id, server]));
+  const byAddress = new Map(existing.servers.map((server) => [addressOf(server), server]));
   // servers.json 顶层就是数组，也接受包在 servers 字段里的对象
   const list = Array.isArray(raw)
     ? raw
@@ -57,12 +80,18 @@ export function normalizeConfig(raw: unknown, existing: RemoteConfig = { selecte
   for (const item of list) {
     const parsed = normalizeServer(item);
     if (!parsed || servers.some((server) => server.id === parsed.id)) continue;
-    const previous = stored.get(parsed.id);
+    const previous = byId.get(parsed.id) ?? byAddress.get(addressOf(parsed));
     const cleared = isRecord(item) && item.clearSecret === true;
+    // 整份 servers.json 里没有的字段一律沿用已存的，粘贴覆盖不会丢工作路径
+    const given = isRecord(item);
+    const missing = (...keys: string[]) => !given || keys.every((key) => !(key in item));
+    const workPath = missing("workPath", "work_path") ? (previous?.workPath ?? "") : parsed.workPath;
+    const workPaths = missing("workPaths", "work_paths") ? (previous?.workPaths ?? []) : parsed.workPaths;
     servers.push({
       ...parsed,
       password: cleared || parsed.password ? parsed.password : (previous?.password ?? ""),
       keyPassphrase: cleared || parsed.keyPassphrase ? parsed.keyPassphrase : (previous?.keyPassphrase ?? ""),
+      ...withWorkPath(workPath, workPaths),
     });
   }
   const selectedId = isRecord(raw) ? asText(raw.selectedId) : "";  return {

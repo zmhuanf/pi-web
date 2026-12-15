@@ -13,6 +13,10 @@ export interface RemoteServer {
   keyFile: string;
   keyPassphrase: string;
   osType: RemoteOsType;
+  /** 连上后在目标机上的工作目录，空表示登录目录 */
+  workPath: string;
+  /** 工作路径的下拉候选，按服务器各存一份 */
+  workPaths: string[];
 }
 
 /** 发给页面的形态：密码与密钥口令不外传，只说明是否已设置 */

@@ -100,6 +100,8 @@ interface ConfiguredRemote {
 	port: number;
 	password: string;
 	keyFile: string;
+	/** 目标机上的工作目录，空表示登录目录 */
+	workPath: string;
 	shell: RemoteShell;
 }
 
@@ -119,6 +121,8 @@ function readConfiguredRemote(): ConfiguredRemote | null {
 			password?: unknown;
 			keyFile?: unknown;
 			osType?: unknown;
+			workPath?: unknown;
+			work_path?: unknown;
 		} | undefined);
 		if (!selected || typeof selected.host !== "string" || typeof selected.username !== "string") return null;
 		return {
@@ -127,6 +131,9 @@ function readConfiguredRemote(): ConfiguredRemote | null {
 			port: Number(selected.port) || 22,
 			password: typeof selected.password === "string" ? selected.password : "",
 			keyFile: typeof selected.keyFile === "string" ? selected.keyFile : "",
+			workPath: typeof (selected.workPath ?? selected.work_path) === "string"
+				? normalizeRemotePath(String(selected.workPath ?? selected.work_path))
+				: "",
 			shell: selected.osType === "windows" ? "powershell" : "bash",
 		};
 	} catch {
@@ -1548,9 +1555,18 @@ export default function (pi: ExtensionAPI) {
 					console.log(`[pi-web] SSH 远端实际是 ${auth.shell}，不用配置里的 ${configured.shell}`);
 				}
 				const probe = await probeRemotePaths(remote);
+				// 没配路径或是登录目录就用登录目录；配了但目标机上没有则退回登录目录并提示
+				let remoteCwd = (configured || portOnly || sep < 0 ? probe.cwd : suffix).replace(/\/+$/, "") || "/";
+				if (configured?.workPath) {
+					if (await remotePathExists(remote, configured.workPath)) {
+						remoteCwd = configured.workPath;
+					} else {
+						sessionCtx?.ui.notify(`远端没有工作路径 ${configured.workPath}，改用 ${remoteCwd}`, "error");
+					}
+				}
 				resolvedSsh = {
 					remote,
-					remoteCwd: (configured || portOnly || sep < 0 ? probe.cwd : suffix).replace(/\/+$/, "") || "/",
+					remoteCwd,
 					remoteHome: probe.home,
 					auth,
 				};

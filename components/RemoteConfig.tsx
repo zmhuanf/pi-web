@@ -41,6 +41,8 @@ interface Draft {
   password: string;
   keyFile: string;
   osType: "linux" | "windows";
+  workPath: string;
+  workPaths: string[];
   hasPassword: boolean;
   isNew: boolean;
 }
@@ -60,6 +62,8 @@ function draftOf(server: RemoteServerView): Draft {
     password: "",
     keyFile: server.keyFile,
     osType: server.osType,
+    workPath: server.workPath,
+    workPaths: [...server.workPaths],
     hasPassword: server.hasPassword,
     isNew: false,
   };
@@ -75,6 +79,8 @@ function emptyDraft(): Draft {
     password: "",
     keyFile: "",
     osType: "linux",
+    workPath: "",
+    workPaths: [],
     hasPassword: false,
     isNew: true,
   };
@@ -90,6 +96,8 @@ function draftToServer(draft: Draft): Record<string, unknown> {
     ...(draft.password ? { password: draft.password } : {}),
     keyFile: draft.keyFile.trim(),
     osType: draft.osType,
+    workPath: draft.workPath,
+    workPaths: draft.workPaths,
   };
 }
 
@@ -111,6 +119,8 @@ function draftChanged(draft: Draft, server: RemoteServerView | undefined): boole
     || draft.username !== server.username
     || draft.keyFile !== server.keyFile
     || draft.osType !== server.osType
+    || draft.workPath !== server.workPath
+    || draft.workPaths.join("\n") !== server.workPaths.join("\n")
     || draft.password.length > 0;
 }
 
@@ -123,6 +133,8 @@ export function RemoteConfig({ embedded, onClose }: Props) {
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
+  const [pathOpen, setPathOpen] = useState(false);
+  const [pathDraft, setPathDraft] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
@@ -164,7 +176,22 @@ export function RemoteConfig({ embedded, onClose }: Props) {
 
   const openDraft = (server: RemoteServerView) => {
     setDraft(draftOf(server));
+    setPathOpen(false);
+    setPathDraft("");
     setStatus(null);
+  };
+
+  /** 新路径写进候选并选中；反斜杠统一成正斜杠，远端命令与路径镜像都以此为准 */
+  const addPath = (current: Draft) => {
+    const value = pathDraft.trim().replaceAll("\\", "/");
+    if (!value) return;
+    setDraft({
+      ...current,
+      workPath: value,
+      workPaths: current.workPaths.includes(value) ? current.workPaths : [...current.workPaths, value],
+    });
+    setPathDraft("");
+    setPathOpen(false);
   };
 
   const selectById = async (id: string | null) => {
@@ -350,6 +377,42 @@ export function RemoteConfig({ embedded, onClose }: Props) {
                     <option value="windows">Windows</option>
                   </select>
                 </label>
+                <div className="remote-field remote-field-wide">
+                  <span className="remote-field-label">工作路径</span>
+                  <div className="remote-path-row">
+                    <select
+                      className="config-add-source-input"
+                      value={draft.workPath}
+                      onChange={(event) => setDraft({ ...draft, workPath: event.target.value })}
+                    >
+                      <option value="">登录目录</option>
+                      {draft.workPaths.map((item) => (
+                        <option key={item} value={item}>{item}</option>
+                      ))}
+                    </select>
+                    <ConfigButton size="small" onClick={() => setPathOpen(!pathOpen)}>
+                      +
+                    </ConfigButton>
+                  </div>
+                  {pathOpen ? (
+                    <div className="remote-path-row">
+                      <input
+                        className="config-add-source-input"
+                        value={pathDraft}
+                        placeholder={draft.osType === "windows" ? "C:/Users/hy/project" : "/root/project"}
+                        autoFocus
+                        onChange={(event) => setPathDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") addPath(draft);
+                          if (event.key === "Escape") setPathOpen(false);
+                        }}
+                      />
+                      <ConfigButton size="small" onClick={() => addPath(draft)}>
+                        添加
+                      </ConfigButton>
+                    </div>
+                  ) : null}
+                </div>
               </div>
             </>
           ) : (

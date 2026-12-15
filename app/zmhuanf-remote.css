@@ -70,6 +70,23 @@
   grid-column: 1 / -1;
 }
 
+/* 下拉框与加号同一行，加号不会被拉宽 */
+.remote-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.remote-path-row > .config-add-source-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.remote-path-row > button {
+  flex: none;
+}
+
 .remote-enable {
   display: flex;
   align-items: center;
