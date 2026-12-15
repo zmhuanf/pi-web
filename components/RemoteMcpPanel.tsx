@@ -187,8 +187,10 @@ export function RemoteMcpPanel({ serverId, serverName, onBack }: Props) {
       setError("需要是一个对象，键为 MCP 名称");
       return;
     }
+    // 粘贴的是整段 mcp.json（{ "mcpServers": {...} }）时取里层
+    const root = isRecord(parsed.mcpServers) && Object.keys(parsed).length === 1 ? parsed.mcpServers : parsed;
     const next: McpServers = {};
-    for (const [name, value] of Object.entries(parsed)) {
+    for (const [name, value] of Object.entries(root)) {
       if (isRecord(value)) next[name] = value;
     }
     if (await save(next)) setDraft(null);

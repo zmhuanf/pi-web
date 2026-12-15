@@ -29,7 +29,7 @@ function parseFile(agentDir?: string): RemoteMcpFile {
     const result: RemoteMcpFile = {};
     for (const [id, value] of Object.entries(raw.servers)) {
       if (!isRecord(value) || !isRecord(value.mcpServers)) continue;
-      result[id] = normalizeMcpServers(value.mcpServers);
+      result[id] = unwrapServers(normalizeMcpServers(value.mcpServers));
     }
     return result;
   } catch {
@@ -47,6 +47,15 @@ export function normalizeMcpServers(raw: unknown): McpServerConfigs {
   return result;
 }
 
+/** 兼容早期把整段 { mcpServers: ... } 存进来的数据，解包回条目表 */
+function unwrapServers(servers: McpServerConfigs): McpServerConfigs {
+  const keys = Object.keys(servers);
+  if (keys.length === 1 && keys[0] === "mcpServers" && isRecord(servers.mcpServers)) {
+    return normalizeMcpServers(servers.mcpServers);
+  }
+  return servers;
+}
+
 export function readRemoteMcpServers(serverId: string, agentDir?: string): McpServerConfigs {
   return parseFile(agentDir)[serverId] ?? {};
 }
@@ -54,7 +63,7 @@ export function readRemoteMcpServers(serverId: string, agentDir?: string): McpSe
 export function writeRemoteMcpServers(serverId: string, servers: unknown, agentDir?: string): McpServerConfigs {
   const path = remoteMcpPath(agentDir);
   const file = parseFile(agentDir);
-  const normalized = normalizeMcpServers(servers);
+  const normalized = unwrapServers(normalizeMcpServers(servers));
   file[serverId] = normalized;
   mkdirSync(dirname(path), { recursive: true });
   const body = { servers: Object.fromEntries(Object.entries(file).map(([id, mcpServers]) => [id, { mcpServers }])) };
