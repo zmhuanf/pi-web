@@ -688,7 +688,7 @@ function createRemoteLsOps(remote: string, remoteCwd: string, localCwd: string):
 				const [name, kind] = line.split("\t");
 				if (!name) continue;
 				names.push(name);
-				entryKinds.set(nodePath.join(p, name), kind === "d");
+				entryKinds.set(path.join(p, name), kind === "d");
 			}
 			return names;
 		},
@@ -793,7 +793,7 @@ function createPowerShellLsOps(remote: string, remoteCwd: string, localCwd: stri
 				const [name, kind] = line.split("\t");
 				if (!name) continue;
 				names.push(name);
-				entryKinds.set(nodePath.join(p, name), kind === "1");
+				entryKinds.set(path.join(p, name), kind === "1");
 			}
 			return names;
 		},
