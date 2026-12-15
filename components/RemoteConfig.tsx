@@ -102,6 +102,18 @@ function serversOf(body: unknown): unknown[] | null {
   return null;
 }
 
+/** 与已存的服务器比一遍，只有真的改过才算未保存 */
+function draftChanged(draft: Draft, server: RemoteServerView | undefined): boolean {
+  if (!server) return true;
+  return draft.name !== server.name
+    || draft.host !== server.host
+    || draft.port !== String(server.port)
+    || draft.username !== server.username
+    || draft.keyFile !== server.keyFile
+    || draft.osType !== server.osType
+    || draft.password.length > 0;
+}
+
 export function RemoteConfig({ embedded, onClose }: Props) {
   const [snapshot, setSnapshot] = useState<RemoteSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -228,6 +240,7 @@ export function RemoteConfig({ embedded, onClose }: Props) {
 
   const savedDraft = draft && servers.some((server) => server.id === draft.id) ? draft : null;
   const mcpServer = servers.find((server) => server.id === savedDraft?.id) ?? null;
+  const dirty = draft ? draftChanged(draft, servers.find((server) => server.id === draft.id)) : false;
 
   return (
     <ConfigPanelShell embedded={embedded} title="远端" onClose={onClose}>
@@ -347,7 +360,7 @@ export function RemoteConfig({ embedded, onClose }: Props) {
       <ConfigFooter
         status={(
           <ConfigFooterStatus
-            summary={error ?? status ?? (draft ? "有未保存的修改" : (snapshot?.path ?? ""))}
+            summary={error ?? status ?? (dirty ? "有未保存的修改" : (snapshot?.path ?? ""))}
             tone={error ? "error" : status?.startsWith("✗") ? "warning" : "default"}
           />
         )}
