@@ -352,8 +352,12 @@ function startUpstream(remote: string): void {
 	if (!bin || !fingerprint) return;
 	const args = ["-share", "-ssh", "-batch"];
 	if (auth.port) args.push("-P", auth.port);
-	args.push("-pw", auth.password ?? "", "-hostkey", fingerprint, remote, "cat");
-	// stdin 保持打开且不 end，远端 cat 阻塞即保持连接；Node 退出时管道关闭自动收盘
+	// 保持连接的命令必须不依赖远端默认 shell：Windows 远端的 cat 只在 PowerShell 里有别名
+	const keepAlive = isPowerShellRemote()
+		? `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from("[Console]::In.ReadToEnd() | Out-Null", "utf16le").toString("base64")}`
+		: "cat";
+	args.push("-pw", auth.password ?? "", "-hostkey", fingerprint, remote, keepAlive);
+	// stdin 保持打开且不 end，远端命令阻塞在读取上即保持连接；Node 退出时管道关闭自动收盘
 	const child = spawn(bin, args, { stdio: ["pipe", "ignore", "ignore"] });
 	child.unref();
 	const drop = () => {
@@ -456,10 +460,19 @@ function spawnPlink(remote: string, command: string, options: PlinkRunOptions, f
 	});
 }
 
+// plink 自身致命错误（共享连接已死），命令本身的报错不会带这个前缀
+const PLINK_FATAL = /FATAL ERROR: (Remote side|Connection|Network)/i;
+
 // plink 执行；hostkey 未缓存时提取指纹自动信任并重试一次再到缓存文件
 function plinkOutput(remote: string, command: string, options: PlinkRunOptions = {}): Promise<PlinkResult> {
 	return spawnPlink(remote, command, options, storedHostKey(remote)).then(async (result) => {
-		if (result.code === 0 || result.code === undefined || storedHostKey(remote)) return result;
+		if (result.code === 0 || result.code === undefined) return result;
+		// 上游断掉时后续 -share 全部报连接被关，丢掉它重建后再试一次
+		if (PLINK_FATAL.test(result.stderr)) {
+			stopUpstream(upstreamKey(remote));
+			return spawnPlink(remote, command, options, storedHostKey(remote));
+		}
+		if (storedHostKey(remote)) return result;
 		const fingerprint = extractFingerprint(result.stderr);
 		if (!fingerprint) return result;
 		saveHostKey(remote, fingerprint);
