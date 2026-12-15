@@ -5,6 +5,7 @@ import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, use
 import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
 import { FollowButton } from "./zmhuanf/FollowButton";
+import { RemoteSwitcher } from "./zmhuanf/RemoteSwitcher";
 import { useGlobalKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { OpenSessionContext } from "./open-session-context";
 import { SessionSidebar, type SelectSessionOptions, type SessionSidebarControl } from "./SessionSidebar";
@@ -2660,6 +2661,7 @@ export function AppShell() {
               {renderProjectTrustWarning(false)}
               {renderChatToolbarActions(false)}
               {renderFollowButton(false)}
+              <RemoteSwitcher />
               {renderDebugButton(false)}
               {renderSessionStatsButton(false)}
             </>
