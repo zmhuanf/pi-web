@@ -34,6 +34,7 @@ import { mayReadProjectConfigNow } from "./project-trust";
 import { cancellableDelay } from "./cancellable-delay";
 import { errorMessage } from "./errors";
 import { isRecord } from "./is-record";
+import { applyRemoteMcpPolicy } from "./zmhuanf/mcp-remote";
 
 export { canonicalJson };
 
@@ -725,7 +726,7 @@ class HostInstance {
   sync(): Promise<void> {
     const synced = this.enqueue(async () => {
       if (!this.active || !this.ctx) return;
-      const desired = this.desiredServers(this.ctx);
+      const desired = await applyRemoteMcpPolicy(this.desiredServers(this.ctx), this.options.agentDir);
       // Tools loaded from a released server stay remembered only while its entry is unchanged.
       for (const [name, saved] of [...this.loadedTools]) {
         const wanted = desired.get(name);

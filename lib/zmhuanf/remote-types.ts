@@ -32,6 +32,9 @@ export interface RemoteConfigView {
   servers: RemoteServerView[];
 }
 
+/** `条目键(scope:name) → 勾选的服务器 id`，见 lib/zmhuanf/mcp-remote.ts */
+export type McpRemoteTargets = Record<string, string[]>;
+
 export function remoteServerView(server: RemoteServer): RemoteServerView {
   const { password, keyPassphrase, ...rest } = server;
   return { ...rest, hasPassword: password.length > 0, hasKeyPassphrase: keyPassphrase.length > 0 };

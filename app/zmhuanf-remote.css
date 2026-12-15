@@ -58,3 +58,36 @@
   color: var(--text-dim);
   font-size: 11px;
 }
+
+/* MCP 详情里的「远端服务器」勾选：每台一行，当前那台带标记 */
+.mcp-remote-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mcp-remote-target {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.mcp-remote-target input {
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.mcp-remote-target > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-remote-target-current {
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 10px;
+}
