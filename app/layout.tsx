@@ -5,6 +5,7 @@ import { THEME_INIT_SCRIPT } from "@/lib/theme";
 import "katex/dist/katex.min.css";
 import "./globals.css";
 import "./settings.css";
+import "./zmhuanf-remote.css";
 import "./sidebar.css";
 import "./sidebar-menu.css";
 import "./debug-panel.css";

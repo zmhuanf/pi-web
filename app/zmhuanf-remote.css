@@ -1,0 +1,60 @@
+/* Settings › Remote：服务器清单与试连，其余布局复用 SettingsUi 的 config-* 样式 */
+
+.remote-status {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.remote-status > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-row-meta {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.remote-import {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 6px 10px;
+  border-top: 1px solid var(--border);
+}
+
+.remote-import-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* 编辑表单按宽度自动换列，窄面板与手机都只占一列 */
+.remote-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 14px;
+  margin-top: 16px;
+}
+
+.remote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.remote-field-label {
+  color: var(--text-dim);
+  font-size: 11px;
+}

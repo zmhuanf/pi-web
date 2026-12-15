@@ -51,6 +51,7 @@ import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./c
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
 import { prepareGitBranchSource } from "./extension-frame";
 import { createAskUserExtension } from "./zmhuanf/ask-user";
+import { syncSshSelection } from "./zmhuanf/ssh-session";
 import {
   createPiWebBuiltinExtensions,
   createSideChatBuiltinExtensions,
@@ -830,6 +831,8 @@ export async function startRpcSession(
     const settingsManager = SettingsManager.create(sessionCwd, agentDir, {
       projectTrusted: getProjectTrustStatus(sessionCwd, agentDir).trusted,
     });
+    // 远端清单的选中项在这里生效：工具名与 ssh 扩展读的是同一次选中结果
+    syncSshSelection();
     // A side chat's allow-list is its parent's full tool list, so its request
     // matches the parent's and reuses the parent's prompt cache; what it may
     // run is cut to SIDE_TOOLS by the side tool policy extension below. Left

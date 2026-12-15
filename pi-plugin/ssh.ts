@@ -21,9 +21,11 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	type BashOperations,
@@ -47,15 +49,68 @@ import {
 	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 
-// 冒号后纯数字视为端口（如 host:2222），跨会话可被 buildSshInvocation 读取
-let sshPort: string | undefined;
-
-// 远端执行方式：--ps 的远端是 Windows，PowerShell 是它唯一可用的 shell
+// 远端执行方式：Windows 远端只认 PowerShell，Linux 远端用 bash
 type RemoteShell = "bash" | "powershell";
-let remoteShell: RemoteShell = "bash";
+
+// 一台远端的连接参数：会话之间可以不同，所以不能放进程级变量
+interface SshAuth {
+	port?: string;
+	password?: string;
+	keyFile?: string;
+	shell: RemoteShell;
+}
+
+const authStore = new AsyncLocalStorage<SshAuth>();
+
+// 启动参数（--ssh …）派生的兜底值，只有不在任何工具调用内时才用到
+const processAuth: SshAuth = { shell: "bash" };
+
+function currentAuth(): SshAuth {
+	return authStore.getStore() ?? processAuth;
+}
 
 function isPowerShellRemote(): boolean {
-	return remoteShell === "powershell";
+	return currentAuth().shell === "powershell";
+}
+
+interface ConfiguredRemote {
+	username: string;
+	host: string;
+	port: number;
+	password: string;
+	keyFile: string;
+	shell: RemoteShell;
+}
+
+// Settings › Remote 写入的清单，选中项决定本会话连哪台；与 lib/zmhuanf/remote-servers.ts 同路径同字段
+function readConfiguredRemote(): ConfiguredRemote | null {
+	try {
+		const file = path.join(getAgentDir(), "pi-web-remote.json");
+		const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as {
+			selectedId?: unknown;
+			servers?: unknown[];
+		};
+		const servers = Array.isArray(raw.servers) ? raw.servers : [];
+		const selected = servers.find((item) => (item as { id?: unknown } | null)?.id === raw.selectedId) as ({
+			username?: unknown;
+			host?: unknown;
+			port?: unknown;
+			password?: unknown;
+			keyFile?: unknown;
+			osType?: unknown;
+		} | undefined);
+		if (!selected || typeof selected.host !== "string" || typeof selected.username !== "string") return null;
+		return {
+			username: selected.username,
+			host: selected.host,
+			port: Number(selected.port) || 22,
+			password: typeof selected.password === "string" ? selected.password : "",
+			keyFile: typeof selected.keyFile === "string" ? selected.keyFile : "",
+			shell: selected.osType === "windows" ? "powershell" : "bash",
+		};
+	} catch {
+		return null;
+	}
 }
 
 // PowerShell 脚本统一前缀：UTF-8 输出，抑制进度流（进度会以 CLIXML 混进 stderr）
@@ -92,6 +147,8 @@ export interface SshTarget {
 	remote: string;
 	remoteCwd: string;
 	remoteHome: string;
+	/** 本会话的连接参数，工具执行期间由 authStore 提供给底层函数 */
+	auth: SshAuth;
 }
 // sshpass/askpass 在本机均无法喂密码（详见排查），密码认证改用 plink -pw
 // 首次连接自动提取指纹并缓存，plink -hostkey 可免交互信任
@@ -100,7 +157,7 @@ const HOSTKEY_STORE = path.join(os.tmpdir(), "pi-web-ssh-hostkeys.json");
 function storedHostKey(remote: string): string | undefined {
 	try {
 		const store = JSON.parse(fs.readFileSync(HOSTKEY_STORE, "utf8"));
-		return store[`${remote}:${sshPort ?? "22"}`];
+		return store[`${remote}:${currentAuth().port ?? "22"}`];
 	} catch {
 		return undefined;
 	}
@@ -113,7 +170,7 @@ function saveHostKey(remote: string, fingerprint: string): void {
 	} catch {
 		// 缓存损坏时重建
 	}
-	store[`${remote}:${sshPort ?? "22"}`] = fingerprint;
+	store[`${remote}:${currentAuth().port ?? "22"}`] = fingerprint;
 	try {
 		fs.writeFileSync(HOSTKEY_STORE, JSON.stringify(store), "utf8");
 	} catch {
@@ -129,8 +186,16 @@ function extractFingerprint(stderr: string): string | undefined {
 
 // 无密码的 key 认证走原生 ssh
 function buildSshInvocation(remote: string, command: string): { bin: string; args: string[]; env: NodeJS.ProcessEnv } {
-	// accept-new 免首次连接 host key 确认（stdin 被 ignore 无法交互）
-	const sshArgs = ["-o", "StrictHostKeyChecking=accept-new", ...(sshPort ? ["-p", sshPort] : []), remote, command];
+	// accept-new 免首次连接 host key 确认（stdin 被 ignore 无法交互）；key 文件与端口都按会话取
+	const auth = currentAuth();
+	const sshArgs = [
+		"-o",
+		"StrictHostKeyChecking=accept-new",
+		...(auth.keyFile ? ["-i", auth.keyFile] : []),
+		...(auth.port ? ["-p", auth.port] : []),
+		remote,
+		command,
+	];
 	return { bin: "ssh", args: sshArgs, env: process.env };
 }
 
@@ -148,7 +213,7 @@ function asStdinTimeout(error: unknown, timeout: number | undefined): unknown {
 // 无密码时走原生 ssh（key 认证），有密码时走 plink -pw
 function execShell(remote: string, script: string, input?: Buffer): Promise<Buffer> {
 	const command = remoteScript(script);
-	const pass = process.env.PI_WEB_SSH_PASSWORD;
+	const pass = currentAuth().password;
 	const timeout = input ? STDIN_TIMEOUT_SEC : undefined;
 	if (!pass) {
 		return sshOutput(remote, command, input, timeout).catch((error) => {
@@ -256,48 +321,68 @@ function resolvePlink(): string | undefined {
 
 // 密码认证无法用原生 ssh 的 ControlMaster，改用 plink -share 复用已认证连接
 const UPSTREAM_IDLE_MS = 10 * 60 * 1000;
-let upstream: { remote: string; child: ChildProcess } | null = null;
-let upstreamIdleTimer: NodeJS.Timeout | undefined;
+// 常驻连接按 远端:端口 分开：两台服务器交替使用时不会互踢对方
+const upstreams = new Map<string, { child: ChildProcess; timer: NodeJS.Timeout }>();
+
+function upstreamKey(remote: string): string {
+	return `${remote}:${currentAuth().port ?? "22"}`;
+}
 
 // 常驻上游：上游自身必须带 -share，否则后续连接无法复用
 function startUpstream(remote: string): void {
+	const auth = currentAuth();
+	const key = upstreamKey(remote);
 	const bin = resolvePlink();
 	const fingerprint = storedHostKey(remote);
 	if (!bin || !fingerprint) return;
 	const args = ["-share", "-ssh", "-batch"];
-	if (sshPort) args.push("-P", sshPort);
-	args.push("-pw", process.env.PI_WEB_SSH_PASSWORD ?? "", "-hostkey", fingerprint, remote, "cat");
+	if (auth.port) args.push("-P", auth.port);
+	args.push("-pw", auth.password ?? "", "-hostkey", fingerprint, remote, "cat");
 	// stdin 保持打开且不 end，远端 cat 阻塞即保持连接；Node 退出时管道关闭自动收盘
 	const child = spawn(bin, args, { stdio: ["pipe", "ignore", "ignore"] });
 	child.unref();
-	child.on("exit", () => {
-		if (upstream?.child === child) upstream = null;
-	});
-	child.on("error", () => {
-		if (upstream?.child === child) upstream = null;
-	});
-	upstream = { remote, child };
+	const drop = () => {
+		if (upstreams.get(key)?.child !== child) return;
+		clearTimeout(upstreams.get(key)?.timer);
+		upstreams.delete(key);
+	};
+	child.on("exit", drop);
+	child.on("error", drop);
+	const timer = setTimeout(() => stopUpstream(key), UPSTREAM_IDLE_MS);
+	timer.unref();
+	upstreams.set(key, { child, timer });
 }
 
-function stopUpstream(): void {
-	if (upstreamIdleTimer) {
-		clearTimeout(upstreamIdleTimer);
-		upstreamIdleTimer = undefined;
+/** 断开一台（给 key）或全部（不传）常驻连接 */
+function stopUpstream(key?: string): void {
+	if (key !== undefined) {
+		const entry = upstreams.get(key);
+		if (!entry) return;
+		clearTimeout(entry.timer);
+		upstreams.delete(key);
+		entry.child.kill();
+		return;
 	}
-	const child = upstream?.child;
-	upstream = null;
-	child?.kill();
+	for (const entry of upstreams.values()) {
+		clearTimeout(entry.timer);
+		entry.child.kill();
+	}
+	upstreams.clear();
 }
 
 // 确保上游存在并刷新空闲计时；无上游时 -share 自动回退为新建连接，不影响正确性
 function touchUpstream(remote: string): void {
-	if (!upstream || upstream.remote !== remote || upstream.child.exitCode !== null || upstream.child.killed) {
-		stopUpstream();
+	const key = upstreamKey(remote);
+	const current = upstreams.get(key);
+	if (!current || current.child.exitCode !== null || current.child.killed) {
+		if (current) stopUpstream(key);
 		startUpstream(remote);
 	}
-	if (upstreamIdleTimer) clearTimeout(upstreamIdleTimer);
-	upstreamIdleTimer = setTimeout(stopUpstream, UPSTREAM_IDLE_MS);
-	upstreamIdleTimer.unref();
+	const entry = upstreams.get(key);
+	if (!entry) return;
+	clearTimeout(entry.timer);
+	entry.timer = setTimeout(() => stopUpstream(key), UPSTREAM_IDLE_MS);
+	entry.timer.unref();
 }
 
 // 单次 spawn plink；指纹缺失时首次连接会因 hostkey 未缓存而失败
@@ -309,9 +394,10 @@ function spawnPlink(remote: string, command: string, options: PlinkRunOptions, f
 			return;
 		}
 		touchUpstream(remote);
+		const auth = currentAuth();
 		const args = ["-share", "-ssh", "-batch"];
-		if (sshPort) args.push("-P", sshPort);
-		args.push("-pw", process.env.PI_WEB_SSH_PASSWORD ?? "");
+		if (auth.port) args.push("-P", auth.port);
+		args.push("-pw", auth.password ?? "");
 		if (fingerprint) args.push("-hostkey", fingerprint);
 		args.push(remote, command);
 		const child = spawn(bin, args, { stdio: [options.input ? "pipe" : "ignore", "pipe", "pipe"] });
@@ -1094,7 +1180,7 @@ function createRemoteBashOps(remote: string, remoteCwd: string, localCwd: string
 	return {
 		exec: (command, cwd, { onData, signal, timeout }) => {
 			const cmd = `cd ${JSON.stringify(toRemote(cwd))} && ${command}`;
-			if (process.env.PI_WEB_SSH_PASSWORD) {
+			if (currentAuth().password) {
 				return plinkOutput(remote, cmd, { onData, signal, timeout }).then((r) => ({ exitCode: r.code ?? 1 }));
 			}
 			return sshRun(remote, cmd, { onData, signal, timeout });
@@ -1107,7 +1193,7 @@ function createPowerShellRemoteOps(remote: string, remoteCwd: string, localCwd: 
 	return {
 		exec: (command, cwd, { onData, signal, timeout }) => {
 			const cmd = remoteScript(`Set-Location -LiteralPath ${psQuote(toRemote(cwd))}\n${command}`);
-			if (process.env.PI_WEB_SSH_PASSWORD) {
+			if (currentAuth().password) {
 				return plinkOutput(remote, cmd, { onData, signal, timeout }).then((r) => ({ exitCode: r.code ?? 1 }));
 			}
 			return sshRun(remote, cmd, { onData, signal, timeout });
@@ -1321,9 +1407,22 @@ export default function (pi: ExtensionAPI) {
 
 	// Resolved lazily on session_start (CLI flags not available during factory)
 	let resolvedSsh: SshTarget | null = null;
+	// Settings › Remote 有选中项：此时未连上也拒绝本地执行，避免打错机器
+	let configuredTarget = false;
+
+	// 工具执行期间把本会话的连接参数放进 async 上下文，多会话并行时不会互串
+	const registerTool = (tool: Parameters<ExtensionAPI["registerTool"]>[0]): void => {
+		const execute = tool.execute;
+		pi.registerTool({
+			...tool,
+			execute: ((...args: Parameters<typeof execute>) =>
+				resolvedSsh ? authStore.run(resolvedSsh.auth, () => execute(...args)) : execute(...args)) as typeof execute,
+		});
+	};
 
 	const getSsh = () => resolvedSsh;
-	const isSshConfigured = () => Boolean(process.env.PI_WEB_SSH || typeof pi.getFlag("ssh") === "string");
+	const isSshConfigured = () =>
+		Boolean(process.env.PI_WEB_SSH || typeof pi.getFlag("ssh") === "string" || configuredTarget);
 	const requireSsh = () => {
 		const ssh = getSsh();
 		if (ssh) return ssh;
@@ -1331,7 +1430,7 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	};
 
-	pi.registerTool({
+	registerTool({
 		...localRead,
 		promptSnippet: "Read file contents",
 		promptGuidelines: ["Use read to examine files instead of cat or sed."],
@@ -1349,7 +1448,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		...localWrite,
 		promptSnippet: "Create or overwrite files",
 		promptGuidelines: ["Use write only for new files or complete rewrites."],
@@ -1367,7 +1466,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		...localEdit,
 		promptSnippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
 		promptGuidelines: [
@@ -1391,7 +1490,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		...localLs,
 		promptSnippet: "List directory contents",
 		async execute(id, params, signal, onUpdate, _ctx) {
@@ -1407,7 +1506,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		...localFind,
 		promptSnippet: "Find files by glob pattern (respects .gitignore)",
 		async execute(id, params, signal, onUpdate, _ctx) {
@@ -1423,7 +1522,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		...localGrep,
 		promptSnippet: "Search file contents for patterns (respects .gitignore)",
 		async execute(_id, params, signal) {
@@ -1436,7 +1535,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		...localBash,
 		promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
 		promptGuidelines: ["You can inspect PI_* environment variables for current model and session details."],
@@ -1448,8 +1547,8 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// --ps 时注册远端 PowerShell 工具，覆盖内置的那个（内置的会绕过 SSH 打本机）
-	pi.registerTool({
+	// 远端是 Windows 时注册 PowerShell 工具（内置的会绕过 SSH 打本机）
+	registerTool({
 		...localPowerShell,
 		promptSnippet: "Execute PowerShell commands",
 		promptGuidelines: ["You can inspect PI_* environment variables for current model and session details."],
@@ -1464,24 +1563,40 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		// 绑定会话 cwd（pi CLI 下等于进程 cwd，pi-web 下以 ctx.cwd 为准）
 		sessionCwd = ctx.cwd;
-		// pi-web 经 ssh-launcher 注入 PI_WEB_SSH，pi CLI 直接传 --ssh flag
+		// Settings › Remote 的选中项优先；没选时退回 --ssh 启动参数（pi-web 经 ssh-launcher 注入 PI_WEB_SSH）
+		const configured = readConfiguredRemote();
 		const flag = pi.getFlag("ssh");
-		const arg = process.env.PI_WEB_SSH ?? (typeof flag === "string" ? flag : undefined);
-		// --ps 由 ssh-launcher 注入，远端是 Windows 时整套远端操作改用 PowerShell
-		remoteShell = process.env.PI_WEB_SSH_SHELL === "powershell" ? "powershell" : "bash";
-		if (arg) {
+		configuredTarget = Boolean(configured);
+		const arg = configured
+			? `${configured.username}@${configured.host}`
+			: process.env.PI_WEB_SSH ?? (typeof flag === "string" ? flag : undefined);
+		// 冒号后纯数字视为端口（host:2222），其余视为远程路径（host:/remote/path）
+		const sep = !configured && arg ? arg.indexOf(":") : -1;
+		const suffix = arg && sep >= 0 ? arg.slice(sep + 1) : "";
+		const portOnly = sep >= 0 && /^\d+$/.test(suffix);
+		const remote = arg ? (sep >= 0 ? arg.slice(0, sep) : arg) : undefined;
+		const auth: SshAuth = configured
+			? {
+					port: String(configured.port),
+					password: configured.password || undefined,
+					keyFile: configured.keyFile || undefined,
+					shell: configured.shell,
+				}
+			: {
+					port: portOnly ? suffix : undefined,
+					password: process.env.PI_WEB_SSH_PASSWORD || undefined,
+					shell: process.env.PI_WEB_SSH_SHELL === "powershell" ? "powershell" : "bash",
+				};
+		Object.assign(processAuth, auth);
+		if (!remote) return;
+		await authStore.run(auth, async () => {
 			try {
-				const sep = arg.indexOf(":");
-				const suffix = sep >= 0 ? arg.slice(sep + 1) : "";
-				// 冒号后纯数字视为端口（host:2222），其余视为远程路径（host:/remote/path）
-				const portOnly = sep >= 0 && /^\d+$/.test(suffix);
-				const remote = sep >= 0 ? arg.slice(0, sep) : arg;
-				if (portOnly) sshPort = suffix;
 				const probe = await probeRemotePaths(remote);
 				resolvedSsh = {
 					remote,
-					remoteCwd: (portOnly || sep < 0 ? probe.cwd : suffix).replace(/\/+$/, "") || "/",
+					remoteCwd: (configured || portOnly || sep < 0 ? probe.cwd : suffix).replace(/\/+$/, "") || "/",
 					remoteHome: probe.home,
+					auth,
 				};
 				const shellLabel = isPowerShellRemote() ? " (PowerShell)" : "";
 				ctx.ui.setStatus("ssh", ctx.ui.theme.fg("accent", `SSH: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}${shellLabel}`));
@@ -1492,7 +1607,7 @@ export default function (pi: ExtensionAPI) {
 				console.error(`[pi-web] SSH failed: ${detail}`);
 				ctx.ui.notify(`SSH 连接失败（${detail}），已拒绝本地执行`, "error");
 			}
-		}
+		});
 	});
 
 	// 会话销毁时释放常驻连接
@@ -1504,7 +1619,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("user_bash", (_event) => {
 		const ssh = requireSsh();
 		if (!ssh) return { operations: localBashOps };
-		return { operations: remoteShellOps(ssh.remote, ssh.remoteCwd, sessionCwd) };
+		// 命令在 handler 返回之后才跑，这里把认证固定进 ops，否则读不到本会话的参数
+		const ops = remoteShellOps(ssh.remote, ssh.remoteCwd, sessionCwd);
+		return {
+			operations: {
+				...ops,
+				exec: (...args: Parameters<typeof ops.exec>) => authStore.run(ssh.auth, () => ops.exec(...args)),
+			},
+		};
 	});
 
 	// 用远端路径覆盖提示词 cwd 段（pi >= 0.86 把它独立成 <cwd> 段，不再是一行文本）
