@@ -58,6 +58,8 @@ interface SshAuth {
 	password?: string;
 	keyFile?: string;
 	shell: RemoteShell;
+	/** 建会话时配置里的 shell，用来分辨用户是否真的改过设置 */
+	baselineShell?: RemoteShell;
 }
 
 const authStore = new AsyncLocalStorage<SshAuth>();
@@ -71,6 +73,19 @@ function currentAuth(): SshAuth {
 
 function isPowerShellRemote(): boolean {
 	return currentAuth().shell === "powershell";
+}
+
+/** 设置里把「远端系统」改成另一套时，已连上的会话下一条命令就跟着切，不必重建会话 */
+function syncConfiguredShell(remote: string): void {
+	const configured = readConfiguredRemote();
+	if (!configured) return;
+	if (`${configured.username}@${configured.host}` !== remote) return;
+	const auth = currentAuth();
+	// 与建会话时一致说明用户没动过，保留探测结果，填错系统也不会退回错误的 shell
+	if (configured.shell === auth.baselineShell) return;
+	auth.baselineShell = configured.shell;
+	auth.shell = configured.shell;
+	processAuth.shell = configured.shell;
 }
 
 interface ConfiguredRemote {
@@ -598,6 +613,19 @@ export function toMirrorPath(input: string, localCwd: string, ssh: SshTarget): s
 	return relative === "" ? "." : relative.split(path.sep).join("/");
 }
 
+/** 远端真实 shell 以探测为准：PowerShell 能跑通就按 PowerShell 走，避免系统填错或 --ssh 未带 --ps 时把 bash 命令发到 Windows */
+async function detectRemoteShell(remote: string, auth: SshAuth): Promise<RemoteShell> {
+	const probed = await authStore.run({ ...auth, shell: "powershell" }, async () => {
+		try {
+			const output = await execShell(remote, "Write-Output ps");
+			return output.toString().trim() === "ps";
+		} catch {
+			return false;
+		}
+	});
+	return probed ? "powershell" : "bash";
+}
+
 // 一次连接取回远端 cwd 与 $HOME，用于路径镜像
 async function probeRemotePaths(remote: string): Promise<{ cwd: string; home: string }> {
 	const script = isPowerShellRemote() ? "(Get-Location).Path; $HOME" : `pwd; printf '%s\n' "$HOME"`;
@@ -640,18 +668,29 @@ async function resolveRemoteGrepTool(remote: string): Promise<"rg" | "grep"> {
 
 function createRemoteLsOps(remote: string, remoteCwd: string, localCwd: string): LsOperations {
 	const toRemote = (p: string) => toRemotePath(p, localCwd, remoteCwd);
+	// ls 会对每个条目录单独 stat，远端模式下就是每条两次往返；列目录时一并取回类型缓存掉
+	const entryKinds = new Map<string, boolean>();
 	return {
 		exists: (p) => remotePathExists(remote, toRemote(p)),
 		stat: async (p) => {
+			const known = entryKinds.get(p);
+			if (known !== undefined) return { isDirectory: () => known };
 			const remotePath = toRemote(p);
 			if (!(await remotePathExists(remote, remotePath))) throw new Error(`Path not found: ${p}`);
 			const isDirectory = await remotePathExists(remote, `${remotePath}/.`);
 			return { isDirectory: () => isDirectory };
 		},
 		readdir: async (p) => {
-			const remotePath = toRemote(p);
-			const output = await execShell(remote, `find ${quoteRemoteArg(remotePath)} -mindepth 1 -maxdepth 1 -printf '%f\\n'`);
-			return output.toString().split(/\r?\n/).filter(Boolean);
+			const output = await execShell(remote, `find ${quoteRemoteArg(toRemote(p))} -mindepth 1 -maxdepth 1 -printf '%f\\t%y\\n'`);
+			const names: string[] = [];
+			for (const line of output.toString().split(/\r?\n/)) {
+				if (!line) continue;
+				const [name, kind] = line.split("\t");
+				if (!name) continue;
+				names.push(name);
+				entryKinds.set(nodePath.join(p, name), kind === "d");
+			}
+			return names;
 		},
 	};
 }
@@ -731,9 +770,13 @@ function createRemoteEditOps(remote: string, remoteCwd: string, localCwd: string
 
 function createPowerShellLsOps(remote: string, remoteCwd: string, localCwd: string): LsOperations {
 	const toRemote = (p: string) => toRemotePath(p, localCwd, remoteCwd);
+	// 同上：目录类型随列表一起取回，避免每个条目两次往返
+	const entryKinds = new Map<string, boolean>();
 	return {
 		exists: (p) => remotePathExists(remote, toRemote(p)),
 		stat: async (p) => {
+			const known = entryKinds.get(p);
+			if (known !== undefined) return { isDirectory: () => known };
 			const remotePath = toRemote(p);
 			if (!(await remotePathExists(remote, remotePath))) throw new Error(`Path not found: ${p}`);
 			const isDirectory = await remotePathIsDirectory(remote, remotePath);
@@ -742,9 +785,17 @@ function createPowerShellLsOps(remote: string, remoteCwd: string, localCwd: stri
 		readdir: async (p) => {
 			const output = await execShell(
 				remote,
-				`Get-ChildItem -LiteralPath ${psQuote(toRemote(p))} -Force | Select-Object -ExpandProperty Name`,
+				`Get-ChildItem -LiteralPath ${psQuote(toRemote(p))} -Force | ForEach-Object { "$($_.Name)\`t$([int]$_.PSIsContainer)" }`,
 			);
-			return output.toString().split(/\r?\n/).filter(Boolean);
+			const names: string[] = [];
+			for (const line of output.toString().split(/\r?\n/)) {
+				if (!line) continue;
+				const [name, kind] = line.split("\t");
+				if (!name) continue;
+				names.push(name);
+				entryKinds.set(nodePath.join(p, name), kind === "1");
+			}
+			return names;
 		},
 	};
 }
@@ -1415,8 +1466,14 @@ export default function (pi: ExtensionAPI) {
 		const execute = tool.execute;
 		pi.registerTool({
 			...tool,
-			execute: ((...args: Parameters<typeof execute>) =>
-				resolvedSsh ? authStore.run(resolvedSsh.auth, () => execute(...args)) : execute(...args)) as typeof execute,
+			execute: ((...args: Parameters<typeof execute>) => {
+				const ssh = resolvedSsh;
+				if (!ssh) return execute(...args);
+				return authStore.run(ssh.auth, () => {
+					syncConfiguredShell(ssh.remote);
+					return execute(...args);
+				});
+			}) as typeof execute,
 		});
 	};
 
@@ -1588,9 +1645,18 @@ export default function (pi: ExtensionAPI) {
 					shell: process.env.PI_WEB_SSH_SHELL === "powershell" ? "powershell" : "bash",
 				};
 		Object.assign(processAuth, auth);
+		// 记下建会话时的配置值，之后只有用户改过才推翻探测结果
+		auth.baselineShell = configured?.shell;
+		processAuth.baselineShell = configured?.shell;
 		if (!remote) return;
 		await authStore.run(auth, async () => {
 			try {
+				// 先认准远端真实 shell，再探路径，否则 PowerShell 远端会被当成 Linux 发 bash 命令
+				auth.shell = await detectRemoteShell(remote, auth);
+				processAuth.shell = auth.shell;
+				if (configured && configured.shell !== auth.shell) {
+					console.log(`[pi-web] SSH 远端实际是 ${auth.shell}，不用配置里的 ${configured.shell}`);
+				}
 				const probe = await probeRemotePaths(remote);
 				resolvedSsh = {
 					remote,
