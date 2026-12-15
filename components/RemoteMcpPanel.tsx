@@ -194,8 +194,8 @@ export function RemoteMcpPanel({ serverId, serverName, onBack }: Props) {
     if (await save(next)) setDraft(null);
   };
 
-  const textField = (label: string, value: string, onChange: (next: string) => void, extra?: { placeholder?: string; multiline?: boolean }) => (
-    <label className="remote-field">
+  const textField = (label: string, value: string, onChange: (next: string) => void, extra?: { placeholder?: string; multiline?: boolean; wide?: boolean }) => (
+    <label className={`remote-field${extra?.wide ? " remote-field-wide" : ""}`}>
       <span className="remote-field-label">{label}</span>
       {extra?.multiline ? (
         <textarea
@@ -249,8 +249,7 @@ export function RemoteMcpPanel({ serverId, serverName, onBack }: Props) {
       ) : (
         <div className="remote-mcp-body">
           <aside className="remote-mcp-list">
-            {names.length === 0 && <span className="mcp-config-line is-dim">还没有条目</span>}
-            {names.map((name) => (
+            {names.length === 0 && <span className="remote-mcp-empty">还没有条目</span>}            {names.map((name) => (
               <button
                 key={name}
                 type="button"
@@ -283,24 +282,24 @@ export function RemoteMcpPanel({ serverId, serverName, onBack }: Props) {
                   {draft.transport === "stdio" ? (
                     <>
                       {textField("命令", draft.command, (command) => setDraft({ ...draft, command }), { placeholder: "npx" })}
-                      {textField("参数（每行一个）", draft.args, (args) => setDraft({ ...draft, args }), { multiline: true, placeholder: "-y\n@modelcontextprotocol/server-everything" })}
-                      {textField("环境变量（KEY=VALUE 每行一个）", draft.env, (env) => setDraft({ ...draft, env }), { multiline: true })}
+                      {textField("参数（每行一个）", draft.args, (args) => setDraft({ ...draft, args }), { multiline: true, wide: true, placeholder: "-y\n@modelcontextprotocol/server-everything" })}
+                      {textField("环境变量（KEY=VALUE 每行一个）", draft.env, (env) => setDraft({ ...draft, env }), { multiline: true, wide: true })}
                     </>
                   ) : (
                     <>
-                      {textField("地址", draft.url, (url) => setDraft({ ...draft, url }), { placeholder: "http://127.0.0.1:3000/mcp" })}
-                      {textField("请求头（KEY: VALUE 每行一个）", draft.headers, (headers) => setDraft({ ...draft, headers }), { multiline: true })}
+                      {textField("地址", draft.url, (url) => setDraft({ ...draft, url }), { placeholder: "http://127.0.0.1:3000/mcp", wide: true })}
+                      {textField("请求头（KEY: VALUE 每行一个）", draft.headers, (headers) => setDraft({ ...draft, headers }), { multiline: true, wide: true })}
                     </>
                   )}
-                  <label className="remote-field remote-field-inline">
-                    <input
-                      type="checkbox"
-                      checked={draft.enabled}
-                      onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })}
-                    />
-                    <span>启用</span>
-                  </label>
                 </div>
+                <label className="remote-enable">
+                  <input
+                    type="checkbox"
+                    checked={draft.enabled}
+                    onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })}
+                  />
+                  <span>启用</span>
+                </label>
                 <div className="remote-mcp-actions">
                   {draft.originalName && (
                     <ConfigButton size="small" variant="danger" onClick={() => void remove(draft.originalName as string)} disabled={busy}>
@@ -313,7 +312,7 @@ export function RemoteMcpPanel({ serverId, serverName, onBack }: Props) {
                 </div>
               </>
             ) : (
-              <span className="mcp-config-line is-dim">选一个条目，或点「添加」</span>
+              <span className="remote-mcp-empty">选一个条目，或点「添加」</span>
             )}
           </div>
         </div>
