@@ -34,7 +34,7 @@ import { mayReadProjectConfigNow } from "./project-trust";
 import { cancellableDelay } from "./cancellable-delay";
 import { errorMessage } from "./errors";
 import { isRecord } from "./is-record";
-import { applyRemoteMcpPolicy } from "./zmhuanf/mcp-remote";
+import { applyRemoteMcpTunnels, remoteDesiredServers } from "./zmhuanf/remote-mcp";
 
 export { canonicalJson };
 
@@ -726,7 +726,7 @@ class HostInstance {
   sync(): Promise<void> {
     const synced = this.enqueue(async () => {
       if (!this.active || !this.ctx) return;
-      const desired = await applyRemoteMcpPolicy(this.desiredServers(this.ctx), this.options.agentDir);
+      const desired = await applyRemoteMcpTunnels(this.desiredServers(this.ctx), this.options.agentDir);
       // Tools loaded from a released server stay remembered only while its entry is unchanged.
       for (const [name, saved] of [...this.loadedTools]) {
         const wanted = desired.get(name);
@@ -1000,6 +1000,9 @@ class HostInstance {
 
   private desiredServers(ctx: ExtensionContext): Map<string, DesiredServer> {
     this.problems = new Map();
+    // 远端模式下只连目标机上的 MCP，本机与项目里的条目一律不参与
+    const remoteDesired = remoteDesiredServers<DesiredServer>(this.options.agentDir, this.options.codemodeAvailable());
+    if (remoteDesired) return remoteDesired;
     const desired = new Map<string, DesiredServer>();
     // Project entries follow the project's trust, as in the pi CLI: the SDK reads
     // `.pi/mcp.json` only once the project is trusted (ADR 0006). Trust is read

@@ -59,35 +59,89 @@
   font-size: 11px;
 }
 
-/* MCP 详情里的「远端服务器」勾选：每台一行，当前那台带标记 */
-.mcp-remote-targets {
+.remote-field-inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 一台服务器的 MCP 子页：左侧条目，右侧表单，JSON 模式撑滴整页 */
+.remote-mcp-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 16px;
+}
+
+.remote-mcp-body {
+  display: flex;
+  flex: 1;
+  gap: 14px;
+  min-height: 0;
+}
+
+.remote-mcp-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 0;
+  flex-shrink: 0;
+  width: 210px;
+  padding-right: 10px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
 }
 
-.mcp-remote-target {
+.remote-mcp-item {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
   cursor: pointer;
 }
 
-.mcp-remote-target input {
-  flex-shrink: 0;
-  margin: 0;
+.remote-mcp-item:hover,
+.remote-mcp-item.is-active {
+  background: var(--bg-selected);
 }
 
-.mcp-remote-target > span {
+.remote-mcp-item-name {
+  font-size: 12px;
+}
+
+.remote-mcp-item-summary {
   overflow: hidden;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.mcp-remote-target-current {
-  flex-shrink: 0;
-  color: var(--accent);
-  font-size: 10px;
+.remote-mcp-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.remote-mcp-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.remote-mcp-json {
+  flex: 1;
+  min-height: 240px;
+  font-family: var(--font-mono);
 }

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/lib/errors";
 import { readJsonBody, readJsonOrThrow } from "@/lib/fetch-json";
 import type { RemoteConfigView, RemoteServerView } from "@/lib/zmhuanf/remote-types";
+import { RemoteMcpPanel } from "./RemoteMcpPanel";
 import {
   ConfigButton,
   ConfigDetail,
@@ -109,6 +110,7 @@ export function RemoteConfig({ embedded, onClose }: Props) {
   const [pasted, setPasted] = useState("");
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
@@ -224,8 +226,14 @@ export function RemoteConfig({ embedded, onClose }: Props) {
     </label>
   );
 
+  const savedDraft = draft && servers.some((server) => server.id === draft.id) ? draft : null;
+  const mcpServer = servers.find((server) => server.id === savedDraft?.id) ?? null;
+
   return (
     <ConfigPanelShell embedded={embedded} title="远端" onClose={onClose}>
+      {mcpOpen && mcpServer ? (
+        <RemoteMcpPanel serverId={mcpServer.id} serverName={mcpServer.name} onBack={() => setMcpOpen(false)} />
+      ) : (<>
       <div className="remote-status">
         <span>{`当前：${currentName}`}</span>
         <ConfigButton size="small" onClick={() => void selectById(null)} disabled={busy || selectedId === null}>
@@ -303,6 +311,9 @@ export function RemoteConfig({ embedded, onClose }: Props) {
                   <ConfigButton size="small" onClick={() => void selectById(draft.id)} disabled={busy || draft.isNew || draft.id === selectedId}>
                     使用这台
                   </ConfigButton>
+                  <ConfigButton size="small" onClick={() => setMcpOpen(true)} disabled={!savedDraft}>
+                    MCP
+                  </ConfigButton>
                 </ConfigDetailActions>
               </ConfigDetailHeader>
               <div className="remote-form">
@@ -352,6 +363,7 @@ export function RemoteConfig({ embedded, onClose }: Props) {
           </>
         )}
       </ConfigFooter>
+      </>)}
     </ConfigPanelShell>
   );
 }

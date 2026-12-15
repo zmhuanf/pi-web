@@ -153,7 +153,6 @@ import {
 } from "./mcp-config-helpers";
 import { McpAddServer, type McpAddActionRequest } from "./McpAddServer";
 import { EMPTY_MCP_ADD_DRAFT, type McpAddDraft } from "./mcp-add-helpers";
-import { McpRemoteTargets } from "./McpRemoteTargets";
 import { McpSignInRow } from "./McpSignIn";
 import {
   MCP_SIGN_IN_POLL_MS,
@@ -1704,7 +1703,6 @@ function McpServerDetail({
             </span>
           </ConfigDetailGridRow>
         )}
-        <McpRemoteTargets serverKey={`${server.scope}:${server.name}`} />
         <ConfigDetailGridRow label={t("mcp.detail.file")} tone="dim" mono className="mcp-config-code">
           {displayMcpPath(server.sourcePath)}
         </ConfigDetailGridRow>
