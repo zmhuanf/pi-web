@@ -64,6 +64,12 @@ interface SshAuth {
 
 const authStore = new AsyncLocalStorage<SshAuth>();
 
+// 会话状态提示用到的扩展上下文部分
+interface UiBridge {
+	setStatus(key: string, text: string | undefined): void;
+	theme: { fg(color: string, text: string): string };
+	notify(message: string, level?: string): void;
+}
 // 启动参数（--ssh …）派生的兜底值，只有不在任何工具调用内时才用到
 const processAuth: SshAuth = { shell: "bash" };
 
@@ -1473,24 +1479,94 @@ export default function (pi: ExtensionAPI) {
 	let resolvedSsh: SshTarget | null = null;
 	// Settings › Remote 有选中项：此时未连上也拒绝本地执行，避免打错机器
 	let configuredTarget = false;
+	// 启动参数只在 session_start 读一次，之后每次重算都复用
+	let sshFlag: string | undefined;
 
 	// 工具执行期间把本会话的连接参数放进 async 上下文，多会话并行时不会互串
 	const registerTool = (tool: Parameters<ExtensionAPI["registerTool"]>[0]): void => {
 		const execute = tool.execute;
 		pi.registerTool({
 			...tool,
-			execute: ((...args: Parameters<typeof execute>) => {
+			execute: (async (...args: Parameters<typeof execute>) => {
+				await applySelection(false);
 				const ssh = resolvedSsh;
 				if (!ssh) return execute(...args);
-				return authStore.run(ssh.auth, () => {
-					syncConfiguredShell(ssh.remote);
-					return execute(...args);
-				});
+				return authStore.run(ssh.auth, () => execute(...args));
 			}) as typeof execute,
 		});
 	};
 
 	const getSsh = () => resolvedSsh;
+
+	// 每次工具执行前重算目标：改设置后下一条命令就按新选择跑，切回本地立即生效
+	const applySelection = async (announce: boolean): Promise<void> => {
+		const configured = readConfiguredRemote();
+		configuredTarget = Boolean(configured);
+		const arg = configured
+			? `${configured.username}@${configured.host}`
+			: process.env.PI_WEB_SSH ?? sshFlag;
+		const remote = arg ? arg.split(":")[0] : undefined;
+		if (!remote) {
+			if (!resolvedSsh) return;
+			resolvedSsh = null;
+			stopUpstream();
+			sessionCtx?.ui.setStatus("ssh", undefined);
+			if (announce) sessionCtx?.ui.notify("已切回本地执行", "info");
+			console.log("[pi-web] SSH disconnected: 已切回本地执行");
+			return;
+		}
+		// 同一台机器：只跟随远端系统的改动，不重连、不换 cwd
+		if (resolvedSsh?.remote === remote) {
+			syncConfiguredShell(remote);
+			return;
+		}
+		// 冒号后纯数字视为端口（host:2222），其余视为远程路径（host:/remote/path）
+		const sep = !configured && arg ? arg.indexOf(":") : -1;
+		const suffix = arg && sep >= 0 ? arg.slice(sep + 1) : "";
+		const portOnly = sep >= 0 && /^\d+$/.test(suffix);
+		const auth: SshAuth = configured
+			? {
+					port: String(configured.port),
+					password: configured.password || undefined,
+					keyFile: configured.keyFile || undefined,
+					shell: configured.shell,
+				}
+			: {
+					port: portOnly ? suffix : undefined,
+					password: process.env.PI_WEB_SSH_PASSWORD || undefined,
+					shell: process.env.PI_WEB_SSH_SHELL === "powershell" ? "powershell" : "bash",
+				};
+		Object.assign(processAuth, auth);
+		auth.baselineShell = configured?.shell;
+		processAuth.baselineShell = configured?.shell;
+		await authStore.run(auth, async () => {
+			try {
+				// 先认准远端真实 shell，再探路径，否则 PowerShell 远端会被当成 Linux 发 bash 命令
+				auth.shell = await detectRemoteShell(remote, auth);
+				processAuth.shell = auth.shell;
+				if (configured && configured.shell !== auth.shell) {
+					console.log(`[pi-web] SSH 远端实际是 ${auth.shell}，不用配置里的 ${configured.shell}`);
+				}
+				const probe = await probeRemotePaths(remote);
+				resolvedSsh = {
+					remote,
+					remoteCwd: (configured || portOnly || sep < 0 ? probe.cwd : suffix).replace(/\/+$/, "") || "/",
+					remoteHome: probe.home,
+					auth,
+				};
+				const shellLabel = auth.shell === "powershell" ? " (PowerShell)" : "";
+				const ui = sessionCtx?.ui;
+				ui?.setStatus("ssh", ui.theme.fg("accent", `SSH: ${remote}:${resolvedSsh.remoteCwd}${shellLabel}`));
+				if (announce) ui?.notify(`SSH mode: ${remote}:${resolvedSsh.remoteCwd}${shellLabel}`, "info");
+				console.log(`[pi-web] SSH connected: ${remote}:${resolvedSsh.remoteCwd}${shellLabel}`);
+			} catch (error) {
+				resolvedSsh = null;
+				const detail = error instanceof Error ? error.message : String(error);
+				console.error(`[pi-web] SSH failed: ${detail}`);
+				sessionCtx?.ui.notify(`SSH 连接失败（${detail}），已拒绝本地执行`, "error");
+			}
+		});
+	};
 	const isSshConfigured = () =>
 		Boolean(process.env.PI_WEB_SSH || typeof pi.getFlag("ssh") === "string" || configuredTarget);
 	const requireSsh = () => {
@@ -1630,63 +1706,16 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// Settings › Remote 的选中项优先；没选时退回 --ssh 启动参数（pi-web 经 ssh-launcher 注入 PI_WEB_SSH）
+	let sessionCtx: UiBridge | undefined;
+
 	pi.on("session_start", async (_event, ctx) => {
 		// 绑定会话 cwd（pi CLI 下等于进程 cwd，pi-web 下以 ctx.cwd 为准）
 		sessionCwd = ctx.cwd;
-		// Settings › Remote 的选中项优先；没选时退回 --ssh 启动参数（pi-web 经 ssh-launcher 注入 PI_WEB_SSH）
-		const configured = readConfiguredRemote();
+		sessionCtx = ctx;
 		const flag = pi.getFlag("ssh");
-		configuredTarget = Boolean(configured);
-		const arg = configured
-			? `${configured.username}@${configured.host}`
-			: process.env.PI_WEB_SSH ?? (typeof flag === "string" ? flag : undefined);
-		// 冒号后纯数字视为端口（host:2222），其余视为远程路径（host:/remote/path）
-		const sep = !configured && arg ? arg.indexOf(":") : -1;
-		const suffix = arg && sep >= 0 ? arg.slice(sep + 1) : "";
-		const portOnly = sep >= 0 && /^\d+$/.test(suffix);
-		const remote = arg ? (sep >= 0 ? arg.slice(0, sep) : arg) : undefined;
-		const auth: SshAuth = configured
-			? {
-					port: String(configured.port),
-					password: configured.password || undefined,
-					keyFile: configured.keyFile || undefined,
-					shell: configured.shell,
-				}
-			: {
-					port: portOnly ? suffix : undefined,
-					password: process.env.PI_WEB_SSH_PASSWORD || undefined,
-					shell: process.env.PI_WEB_SSH_SHELL === "powershell" ? "powershell" : "bash",
-				};
-		Object.assign(processAuth, auth);
-		// 记下建会话时的配置值，之后只有用户改过才推翻探测结果
-		auth.baselineShell = configured?.shell;
-		processAuth.baselineShell = configured?.shell;
-		if (!remote) return;
-		await authStore.run(auth, async () => {
-			try {
-				// 先认准远端真实 shell，再探路径，否则 PowerShell 远端会被当成 Linux 发 bash 命令
-				auth.shell = await detectRemoteShell(remote, auth);
-				processAuth.shell = auth.shell;
-				if (configured && configured.shell !== auth.shell) {
-					console.log(`[pi-web] SSH 远端实际是 ${auth.shell}，不用配置里的 ${configured.shell}`);
-				}
-				const probe = await probeRemotePaths(remote);
-				resolvedSsh = {
-					remote,
-					remoteCwd: (configured || portOnly || sep < 0 ? probe.cwd : suffix).replace(/\/+$/, "") || "/",
-					remoteHome: probe.home,
-					auth,
-				};
-				const shellLabel = isPowerShellRemote() ? " (PowerShell)" : "";
-				ctx.ui.setStatus("ssh", ctx.ui.theme.fg("accent", `SSH: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}${shellLabel}`));
-				ctx.ui.notify(`SSH mode: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}${shellLabel}`, "info");
-				console.log(`[pi-web] SSH connected: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}${shellLabel}`);
-			} catch (error) {
-				const detail = error instanceof Error ? error.message : String(error);
-				console.error(`[pi-web] SSH failed: ${detail}`);
-				ctx.ui.notify(`SSH 连接失败（${detail}），已拒绝本地执行`, "error");
-			}
-		});
+		sshFlag = typeof flag === "string" ? flag : undefined;
+		await applySelection(true);
 	});
 
 	// 会话销毁时释放常驻连接
