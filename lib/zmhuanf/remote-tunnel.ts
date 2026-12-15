@@ -84,6 +84,13 @@ function startSsh(server: RemoteServer, localPort: number, host: string, port: n
   return spawn("ssh", args, { stdio: ["ignore", "ignore", "pipe"] });
 }
 
+// 保持隧道进程存活的命令必须不依赖远端默认 shell：Windows 的 cmd 里没有 cat
+function keepAliveCommand(server: RemoteServer): string {
+	if (server.osType !== "windows") return "cat";
+	const script = Buffer.from("[Console]::In.ReadToEnd() | Out-Null", "utf16le").toString("base64");
+	return `powershell -NoProfile -NonInteractive -EncodedCommand ${script}`;
+}
+
 function startPlink(server: RemoteServer, localPort: number, host: string, port: number, hostKey?: string): ChildProcess {
   const bin = findPlink();
   if (!bin) throw new Error("密码登录需要 plink（scoop install putty 或 winget install PuTTY.PuTTY）");
@@ -96,10 +103,10 @@ function startPlink(server: RemoteServer, localPort: number, host: string, port:
     "-pw", server.password,
     "-L", forwardSpec(localPort, host, port),
     ...(hostKey ? ["-hostkey", hostKey] : []),
-    remote,
-    // 常驻命令：stdin 保持打开，隧道随进程存活
-    "cat",
-  ];
+		remote,
+		// 常驻命令：stdin 保持打开，隧道随进程存活
+		keepAliveCommand(server),
+	];
   return spawn(bin, args, { stdio: ["pipe", "ignore", "pipe"] });
 }
 
