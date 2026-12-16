@@ -22,6 +22,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -60,9 +61,19 @@ interface SshAuth {
 	shell: RemoteShell;
 	/** 建会话时配置里的 shell，用来分辨用户是否真的改过设置 */
 	baselineShell?: RemoteShell;
+	/** 扩展实例标识，常驻会话按它隔离，避免不同 pi 会话互相阻塞 */
+	owner?: string;
+	/** 连接探测阶段强制单次直连，不启动常驻会话 */
+	oneShot?: boolean;
 }
 
 const authStore = new AsyncLocalStorage<SshAuth>();
+// 工具执行的中止信号：SDK 的文件类 ops 接口不带 signal，用上下文传给底层 execShell
+const abortStore = new AsyncLocalStorage<AbortSignal | undefined>();
+
+function currentSignal(): AbortSignal | undefined {
+	return abortStore.getStore();
+}
 
 // 会话状态提示用到的扩展上下文部分
 interface UiBridge {
@@ -92,6 +103,7 @@ function syncConfiguredShell(remote: string, sessionId?: string): void {
 	auth.baselineShell = configured.shell;
 	auth.shell = configured.shell;
 	processAuth.shell = configured.shell;
+	stopResident(auth.owner);
 }
 
 interface ConfiguredRemote {
@@ -296,69 +308,20 @@ function asStdinTimeout(error: unknown, timeout: number | undefined): unknown {
 		: error;
 }
 
-// 无密码时走原生 ssh（key 认证），有密码时走 plink -pw
-function execShell(remote: string, script: string, input?: Buffer): Promise<Buffer> {
-	const command = remoteScript(script);
-	const pass = currentAuth().password;
+// 统一执行入口：优先走远端常驻会话，探测阶段由 auth.oneShot 强制单次直连
+async function execShell(remote: string, script: string, input?: Buffer): Promise<Buffer> {
 	const timeout = input ? STDIN_TIMEOUT_SEC : undefined;
-	if (!pass) {
-		return sshOutput(remote, command, input, timeout).catch((error) => {
-			throw asStdinTimeout(error, timeout);
-		});
-	}
-	return plinkOutput(remote, command, input ? { input, timeout } : {})
-		.then((r) => {
-			if (r.code !== 0) {
-				const stderr = r.stderr.trim();
-				// plink 失败时原因可能在 stdout，两者都带上才能定位
-				throw new Error(`SSH failed (${r.code}): ${stderr || r.stdout.toString().trim()}`);
-			}
-			return r.stdout;
-		})
-		.catch((error) => {
-			throw asStdinTimeout(error, timeout);
-		});
-}
-
-function sshOutput(remote: string, command: string, input?: Buffer, timeout?: number): Promise<Buffer> {
-	return new Promise((resolve, reject) => {
-		const { bin, args, env } = buildSshInvocation(remote, command);
-		// 内容走 stdin：大文件当命令行参数会撑爆 Windows 上限（spawn ENAMETOOLONG）
-		const child = spawn(bin, args, { stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], env });
-		let timedOut = false;
-		const timer = timeout
-			? setTimeout(() => {
-					timedOut = true;
-					child.kill();
-				}, timeout * 1000)
-			: undefined;
-		if (input) {
-			// ssh 提前退出时写 stdin 会抛 EPIPE，吞掉即可由 close 分支报错
-			child.stdin.on("error", () => {});
-			child.stdin.end(input);
+	try {
+		const r = await runRemote(remote, script, { input, timeout, signal: currentSignal() });
+		if (r.code !== 0) {
+			const stderr = r.stderr.toString().trim();
+			// 失败原因可能在 stdout，两者都带上才能定位
+			throw new Error(`SSH failed (${r.code}): ${stderr || r.stdout.toString().trim()}`);
 		}
-		const chunks: Buffer[] = [];
-		const errChunks: Buffer[] = [];
-		child.stdout.on("data", (data) => chunks.push(data));
-		child.stderr.on("data", (data) => errChunks.push(data));
-		child.on("error", (error) => {
-			if (timer) clearTimeout(timer);
-			reject(error);
-		});
-		child.on("close", (code) => {
-			if (timer) clearTimeout(timer);
-			if (timedOut) {
-				reject(new Error(`timeout:${timeout}`));
-			} else if (code !== 0) {
-				const stderr = Buffer.concat(errChunks).toString().trim();
-				// ssh 的部分失败原因只出现在 stdout，两者都带上才能定位
-				const stdout = Buffer.concat(chunks).toString().trim();
-				reject(new Error(`SSH failed (${code}): ${stderr || stdout}`));
-			} else {
-				resolve(Buffer.concat(chunks));
-			}
-		});
-	});
+		return r.stdout;
+	} catch (error) {
+		throw asStdinTimeout(error, timeout);
+	}
 }
 
 interface PlinkRunOptions {
@@ -553,6 +516,601 @@ function plinkOutput(remote: string, command: string, options: PlinkRunOptions =
 	});
 }
 
+// 远端常驻会话：复用一条 SSH 通道逐条执行命令，免去每条命令重启远程 shell 的往返
+// 协议：本地写 base64 行（D: 输入块，C:/F: 命令），远端用随机 token 标记输出边界，本地流式解析
+interface RemoteRunOptions {
+	onData?: (chunk: Buffer) => void;
+	signal?: AbortSignal;
+	timeout?: number;
+	input?: Buffer;
+	/** PowerShell 远端：对象结果按默认表格格式展开（命令工具用） */
+	format?: boolean;
+}
+
+interface RemoteResult {
+	code: number;
+	stdout: Buffer;
+	stderr: Buffer;
+}
+
+interface ActiveRun {
+	options: RemoteRunOptions;
+	stdout: Buffer[];
+	stderr: Buffer[];
+	settled: boolean;
+	timer?: NodeJS.Timeout;
+	keepalive?: NodeJS.Timeout;
+	onAbort?: () => void;
+	resolve: (result: RemoteResult) => void;
+	reject: (error: Error) => void;
+}
+
+class ResidentRetryError extends Error {}
+
+const RESIDENT_IDLE_MS = UPSTREAM_IDLE_MS;
+const RESIDENT_READY_TIMEOUT_MS = 20_000;
+const INPUT_CHUNK_SIZE = 48 * 1024;
+// 远端 PowerShell 的 exit 要等下次 stdin 输入才真正退出，执行期间定时送空行促使其尽快生效
+const PS_EXIT_KEEPALIVE_MS = 150;
+const residents = new Map<string, ResidentSession>();
+const grepToolCache = new Map<string, "rg" | "grep">();
+
+function connectionKey(remote: string): string {
+	const auth = currentAuth();
+	return [auth.owner ?? "default", remote, auth.port ?? "22", auth.password ?? "", auth.keyFile ?? ""].join("\u0000");
+}
+
+function residentKey(remote: string): string {
+	return `${connectionKey(remote)}\u0000${currentAuth().shell}`;
+}
+
+function bashLoopScript(token: string): string {
+	const template = [
+		"TOK='@TOKEN@'",
+		'IN="/tmp/pi-web-ssh-@TOKEN@.in"',
+		'ERR="/tmp/pi-web-ssh-@TOKEN@.err"',
+		"HAS_IN=0",
+		`trap 'rm -f "$IN" "$ERR"' EXIT`,
+		"run_cmd() {",
+		'  local code="$1" status=0',
+		'  printf \'%s:SO\\n\' "$TOK"',
+		'  if [ "$HAS_IN" = 1 ]; then',
+		'    bash -c "$code" <"$IN" 2>"$ERR"',
+		'    status=$?',
+		'    : >"$IN"',
+		'    HAS_IN=0',
+		'  else',
+		'    bash -c "$code" </dev/null 2>"$ERR"',
+		'    status=$?',
+		'  fi',
+		'  if [ -s "$ERR" ]; then',
+		'    printf \'%s:ERR\\n\' "$TOK"',
+		'    base64 -w0 "$ERR"',
+		'    printf \'\\n\'',
+		'    : >"$ERR"',
+		'  fi',
+		'  printf \'%s:EX:%s\\n\' "$TOK" "$status"',
+		"}",
+		'printf \'%s:RD\\n\' "$TOK"',
+		'while IFS= read -r line; do',
+		'  case "$line" in',
+		'    D:*) printf \'%s\' "${line#D:}" | base64 -d >> "$IN"; HAS_IN=1 ;;',
+		'    C:*|F:*) run_cmd "$(printf \'%s\' "${line#*:}" | base64 -d)" ;;',
+		"  esac",
+		"done",
+	].join("\n");
+	return template.replaceAll("@TOKEN@", token);
+}
+
+function powerShellLoopScript(token: string): string {
+	const template = [
+		"$ProgressPreference='SilentlyContinue'",
+		"$ErrorActionPreference='Stop'",
+		"[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+		"$tok='@TOKEN@'",
+		"$nl=[string][char]10",
+		"$out=[Console]::Out",
+		"$inPath=Join-Path ([IO.Path]::GetTempPath()) 'pi-web-ssh-@TOKEN@.in'",
+		"$errPath=Join-Path ([IO.Path]::GetTempPath()) 'pi-web-ssh-@TOKEN@.err'",
+		"$inBytes=New-Object System.Collections.Generic.List[byte]",
+		"$PiSshInput=$null",
+		"$out.Write($tok + ':RD' + $nl)",
+		"$out.Flush()",
+		"foreach ($line in $input) {",
+		"if (-not $line) { continue }",
+		"if ($line.StartsWith('D:')) {",
+		"$inBytes.AddRange([Convert]::FromBase64String($line.Substring(2)))",
+		"continue",
+		"}",
+		"$fmt = $line.StartsWith('F:')",
+		"$code = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Substring(2)))",
+		"if ($inBytes.Count -gt 0) {",
+		"[IO.File]::WriteAllBytes($inPath, $inBytes.ToArray())",
+		"$inBytes.Clear()",
+		"$PiSshInput = $inPath",
+		"} else {",
+		"$PiSshInput = $null",
+		"}",
+		"$sb = [scriptblock]::Create($code)",
+		"$status = 0",
+		"$out.Write($tok + ':SO' + $nl)",
+		"$out.Flush()",
+		"try {",
+		"if ($fmt) {",
+		"& $sb 2> $errPath | Out-String -Stream | ForEach-Object {",
+		"$out.Write($tok + ':O:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_)) + $nl)",
+		"$out.Flush()",
+		"}",
+		"} else {",
+		"& $sb 2> $errPath | ForEach-Object {",
+		"$out.Write($tok + ':O:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_)) + $nl)",
+		"$out.Flush()",
+		"}",
+		"}",
+		"} catch {",
+		"$status = 1",
+		"$out.Write($tok + ':E:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_.Exception.Message)) + $nl)",
+		"$out.Flush()",
+		"}",
+		"if (Test-Path -LiteralPath $errPath) {",
+		"$errText = ''",
+		"try { $errText = [IO.File]::ReadAllText($errPath) } catch {}",
+		"if ($errText.Length -gt 0) {",
+		"$out.Write($tok + ':E:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($errText.TrimEnd())) + $nl)",
+		"$out.Flush()",
+		"}",
+		"Remove-Item -LiteralPath $errPath -Force -ErrorAction SilentlyContinue",
+		"}",
+		"$out.Write($tok + ':EX:' + $status + $nl)",
+		"$out.Flush()",
+		"if ($PiSshInput) {",
+		"Remove-Item -LiteralPath $inPath -Force -ErrorAction SilentlyContinue",
+		"$PiSshInput = $null",
+		"}",
+		"}",
+	].join("\n");
+	return template.replaceAll("@TOKEN@", token);
+}
+
+function buildResidentLauncher(shell: RemoteShell, token: string): string {
+	if (shell === "powershell") {
+		const encoded = Buffer.from(powerShellLoopScript(token), "utf16le").toString("base64");
+		return `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
+	}
+	const decoded = Buffer.from(bashLoopScript(token), "utf8").toString("base64");
+	return `bash -c "$(printf '%s' '${decoded}' | base64 -d)"`;
+}
+
+function spawnResidentProcess(remote: string, launcher: string): ChildProcess {
+	const auth = currentAuth();
+	if (auth.password) {
+		const bin = resolvePlink();
+		if (!bin) {
+			throw new Error("未找到 plink：请 winget install PuTTY.PuTTY 或 scoop install putty，或下载 plink.exe 放入 PATH");
+		}
+		const fingerprint = storedHostKey(remote);
+		if (!fingerprint) throw new ResidentRetryError();
+		const args = ["-ssh", "-batch"];
+		if (auth.port) args.push("-P", auth.port);
+		args.push("-pw", auth.password, "-hostkey", fingerprint, remote, launcher);
+		return spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+	}
+	const { bin, args, env } = buildSshInvocation(remote, launcher);
+	return spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"], env });
+}
+
+class ResidentSession {
+	readonly key: string;
+	readonly owner: string;
+	readonly token: string;
+	readonly shell: RemoteShell;
+	readonly child: ChildProcess;
+	private ready = false;
+	private dead = false;
+	private stopped = false;
+	private procStderr = "";
+	private pending: Buffer = Buffer.alloc(0);
+	private mode: "idle" | "stdout" | "stderrLine" = "idle";
+	private active?: ActiveRun;
+	private queue: Promise<void> = Promise.resolve();
+	private idleTimer?: NodeJS.Timeout;
+	private readyResolve!: () => void;
+	private readyReject!: (error: Error) => void;
+	private readyPromise: Promise<void>;
+
+	constructor(key: string, owner: string, token: string, shell: RemoteShell, child: ChildProcess) {
+		this.key = key;
+		this.owner = owner;
+		this.token = token;
+		this.shell = shell;
+		this.child = child;
+		this.readyPromise = new Promise<void>((resolve, reject) => {
+			this.readyResolve = resolve;
+			this.readyReject = reject;
+		});
+		// 启动失败先挂空处理，避免尚未 await 时报未处理拒绝
+		this.readyPromise.catch(() => {});
+		child.stdout?.on("data", (data: Buffer) => this.feed(data));
+		child.stderr?.on("data", (data: Buffer) => {
+			this.procStderr += data.toString();
+		});
+		child.stdin?.on("error", () => {});
+		child.on("error", (error) => this.handleClose(undefined, error));
+		child.on("close", (code) => this.handleClose(code));
+	}
+
+	get isDead(): boolean {
+		return this.dead;
+	}
+
+	waitReady(): Promise<void> {
+		return this.readyPromise;
+	}
+
+	stop(): void {
+		this.stopped = true;
+		if (this.idleTimer) clearTimeout(this.idleTimer);
+		this.child.kill();
+	}
+
+	exec(script: string, options: RemoteRunOptions): Promise<RemoteResult> {
+		if (options.signal?.aborted) return Promise.reject(new Error("aborted"));
+		const task = this.queue.then(() => this.run(script, options));
+		this.queue = task.then(() => undefined, () => undefined);
+		return abortable(task, options.signal);
+	}
+
+	private scheduleIdle(): void {
+		if (this.idleTimer) clearTimeout(this.idleTimer);
+		this.idleTimer = setTimeout(() => {
+			this.stopped = true;
+			dropResident(this.key, this);
+		}, RESIDENT_IDLE_MS);
+		this.idleTimer.unref();
+	}
+
+	private settle(active: ActiveRun, done: () => void): void {
+		if (active.settled) return;
+		active.settled = true;
+		if (active.timer) clearTimeout(active.timer);
+		if (active.keepalive) clearInterval(active.keepalive);
+		if (active.onAbort) active.options.signal?.removeEventListener("abort", active.onAbort);
+		if (this.active === active) this.active = undefined;
+		done();
+	}
+
+	private run(script: string, options: RemoteRunOptions): Promise<RemoteResult> {
+		return new Promise<RemoteResult>((resolve, reject) => {
+			if (options.signal?.aborted) {
+				reject(new Error("aborted"));
+				return;
+			}
+			if (this.stopped) {
+				reject(new Error("SSH 连接已断开"));
+				return;
+			}
+			if (this.dead) {
+				reject(new ResidentRetryError());
+				return;
+			}
+			const active: ActiveRun = {
+				options,
+				stdout: [],
+				stderr: [],
+				settled: false,
+				resolve,
+				reject,
+			};
+			active.onAbort = () => {
+				this.settle(active, () => active.reject(new Error("aborted")));
+				dropResident(this.key, this);
+			};
+			if (options.timeout) {
+				active.timer = setTimeout(() => {
+					this.settle(active, () => active.reject(new Error(`timeout:${options.timeout}`)));
+					dropResident(this.key, this);
+				}, options.timeout * 1000);
+			}
+			options.signal?.addEventListener("abort", active.onAbort, { once: true });
+			this.active = active;
+			this.writeCommand(script, options).then(() => {
+				if (this.shell !== "powershell" || active.settled || this.dead) return;
+				active.keepalive = setInterval(() => {
+					if (!active.settled && !this.dead) this.child.stdin?.write("\n");
+				}, PS_EXIT_KEEPALIVE_MS);
+				active.keepalive.unref();
+			}, (error) => {
+				this.settle(active, () => active.reject(error instanceof Error ? error : new Error(String(error))));
+				dropResident(this.key, this);
+			});
+		});
+	}
+
+	private async writeCommand(script: string, options: RemoteRunOptions): Promise<void> {
+		const input = options.input;
+		if (input) {
+			for (let offset = 0; offset < input.length; offset += INPUT_CHUNK_SIZE) {
+				await this.writeLine(`D:${input.subarray(offset, offset + INPUT_CHUNK_SIZE).toString("base64")}\n`);
+			}
+		}
+		const code = Buffer.from(script, "utf8").toString("base64");
+		await this.writeLine(`${options.format ? "F" : "C"}:${code}\n`);
+	}
+
+	private writeLine(line: string): Promise<void> {
+		return new Promise<void>((resolve, reject) => {
+			const stdin = this.child.stdin;
+			if (!stdin || stdin.destroyed) {
+				reject(new Error("远端会话输入已关闭"));
+				return;
+			}
+			const onError = (error: Error) => {
+				stdin.off("error", onError);
+				reject(error);
+			};
+			stdin.once("error", onError);
+			stdin.write(line, (error) => {
+				stdin.off("error", onError);
+				if (error) reject(error);
+				else resolve();
+			});
+		});
+	}
+
+	private emitStdout(bytes: Buffer): void {
+		if (bytes.length === 0 || this.mode !== "stdout") return;
+		const active = this.active;
+		if (!active) return;
+		active.stdout.push(bytes);
+		active.options.onData?.(bytes);
+	}
+
+	private feed(data: Buffer): void {
+		this.pending = this.pending.length === 0 ? data : Buffer.concat([this.pending, data]);
+		const marker = Buffer.from(`${this.token}:`);
+		for (;;) {
+			if (this.mode === "stderrLine") {
+				const nl = this.pending.indexOf(0x0a);
+				if (nl === -1) return;
+				const line = this.pending.subarray(0, nl).toString("ascii");
+				this.pending = this.pending.subarray(nl + 1);
+				const active = this.active;
+				if (active) {
+					const bytes = Buffer.from(line, "base64");
+					active.stderr.push(bytes);
+					active.options.onData?.(bytes);
+				}
+				this.mode = "stdout";
+				continue;
+			}
+			const at = this.pending.indexOf(marker);
+			if (at === -1) {
+				// 只保留末尾真正可能是半个 marker 的字节，其余立刻吐出，短输出不拖延流式进度
+				let keep = Math.min(marker.length - 1, this.pending.length);
+				while (keep > 0 && !marker.subarray(0, keep).equals(this.pending.subarray(this.pending.length - keep))) {
+					keep--;
+				}
+				if (this.pending.length > keep) {
+					const raw = this.pending.subarray(0, this.pending.length - keep);
+					this.emitStdout(raw);
+					this.pending = this.pending.subarray(this.pending.length - keep);
+				}
+				return;
+			}
+			if (at > 0) {
+				this.emitStdout(this.pending.subarray(0, at));
+				this.pending = this.pending.subarray(at);
+			}
+			const nl = this.pending.indexOf(0x0a, marker.length);
+			if (nl === -1) return;
+			const line = this.pending.subarray(marker.length, nl).toString("utf8");
+			this.pending = this.pending.subarray(nl + 1);
+			this.handleMarker(line);
+		}
+	}
+
+	private handleMarker(line: string): void {
+		const sep = line.indexOf(":");
+		const kind = sep === -1 ? line : line.slice(0, sep);
+		const payload = sep === -1 ? "" : line.slice(sep + 1);
+		if (kind === "RD") {
+			if (!this.ready && !this.dead) {
+				this.ready = true;
+				this.readyResolve();
+			}
+			return;
+		}
+		if (kind === "SO") {
+			this.mode = "stdout";
+			return;
+		}
+		if (kind === "ERR") {
+			this.mode = "stderrLine";
+			return;
+		}
+		if (kind === "O" || kind === "E") {
+			const active = this.active;
+			if (!active) return;
+			const bytes = Buffer.from(`${Buffer.from(payload, "base64").toString("utf8")}\r\n`);
+			if (kind === "O") active.stdout.push(bytes);
+			else active.stderr.push(bytes);
+			active.options.onData?.(bytes);
+			return;
+		}
+		if (kind === "EX") {
+			this.mode = "idle";
+			const active = this.active;
+			if (!active) return;
+			const code = Number.parseInt(payload, 10);
+			const result: RemoteResult = {
+				code: Number.isFinite(code) ? code : 1,
+				stdout: Buffer.concat(active.stdout),
+				stderr: Buffer.concat(active.stderr),
+			};
+			this.settle(active, () => active.resolve(result));
+			this.scheduleIdle();
+		}
+	}
+
+	private handleClose(code: number | null | undefined, error?: Error): void {
+		if (this.dead) return;
+		this.dead = true;
+		if (this.idleTimer) clearTimeout(this.idleTimer);
+		if (residents.get(this.key) === this) residents.delete(this.key);
+		const detail = this.procStderr.trim();
+		if (!this.ready) {
+			const message = error ? error.message : detail || `远端常驻会话启动失败（退出码 ${code ?? "未知"}）`;
+			this.readyReject(new Error(message));
+		}
+		const active = this.active;
+		if (!active) return;
+		const stderr = Buffer.concat(active.stderr);
+		const result: RemoteResult = {
+			code: code ?? 1,
+			stdout: Buffer.concat(active.stdout),
+			stderr: detail ? Buffer.concat([stderr, Buffer.from(detail)]) : stderr,
+		};
+		this.settle(active, () => active.resolve(result));
+	}
+}
+
+function dropResident(key: string, session: ResidentSession): void {
+	if (residents.get(key) !== session) return;
+	residents.delete(key);
+	session.stop();
+}
+
+/** 断开指定会话（给 owner）或全部（不传）的常驻连接 */
+function stopResident(owner?: string): void {
+	for (const [key, session] of residents) {
+		if (owner !== undefined && session.owner !== owner) continue;
+		residents.delete(key);
+		session.stop();
+	}
+}
+
+async function ensureResident(remote: string): Promise<ResidentSession> {
+	const key = residentKey(remote);
+	let session = residents.get(key);
+	if (!session || session.isDead) {
+		const auth = currentAuth();
+		const token = randomBytes(8).toString("hex");
+		const child = spawnResidentProcess(remote, buildResidentLauncher(auth.shell, token));
+		session = new ResidentSession(key, auth.owner ?? "default", token, auth.shell, child);
+		residents.set(key, session);
+	}
+	try {
+		const ready = session;
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("远端常驻会话启动超时")), RESIDENT_READY_TIMEOUT_MS);
+			ready.waitReady().then(
+				() => {
+					clearTimeout(timer);
+					resolve();
+				},
+				(error) => {
+					clearTimeout(timer);
+					reject(error);
+				},
+			);
+		});
+		return session;
+	} catch (error) {
+		dropResident(key, session);
+		throw error;
+	}
+}
+
+function oneShotSsh(remote: string, command: string, options: RemoteRunOptions): Promise<RemoteResult> {
+	return new Promise((resolve, reject) => {
+		const { bin, args, env } = buildSshInvocation(remote, command);
+		const child = spawn(bin, args, { stdio: [options.input ? "pipe" : "ignore", "pipe", "pipe"], env });
+		let timedOut = false;
+		const timer = options.timeout
+			? setTimeout(() => {
+					timedOut = true;
+					child.kill();
+				}, options.timeout * 1000)
+			: undefined;
+		if (options.input) {
+			// ssh 提前退出时写 stdin 会抛 EPIPE，吞掉即可由 close 分支报错
+			child.stdin.on("error", () => {});
+			child.stdin.end(options.input);
+		}
+		const out: Buffer[] = [];
+		const err: Buffer[] = [];
+		child.stdout.on("data", (data: Buffer) => {
+			out.push(data);
+			options.onData?.(data);
+		});
+		child.stderr.on("data", (data: Buffer) => {
+			err.push(data);
+			options.onData?.(data);
+		});
+		const onAbort = () => child.kill();
+		options.signal?.addEventListener("abort", onAbort, { once: true });
+		child.on("error", (error) => {
+			if (timer) clearTimeout(timer);
+			options.signal?.removeEventListener("abort", onAbort);
+			reject(error);
+		});
+		child.on("close", (code) => {
+			if (timer) clearTimeout(timer);
+			options.signal?.removeEventListener("abort", onAbort);
+			if (options.signal?.aborted) reject(new Error("aborted"));
+			else if (timedOut) reject(new Error(`timeout:${options.timeout}`));
+			else resolve({ code: code ?? 1, stdout: Buffer.concat(out), stderr: Buffer.concat(err) });
+		});
+	});
+}
+
+function oneShotRun(remote: string, script: string, options: RemoteRunOptions): Promise<RemoteResult> {
+	const command = remoteScript(script);
+	if (!currentAuth().password) return oneShotSsh(remote, command, options);
+	return plinkOutput(remote, command, {
+		input: options.input,
+		onData: options.onData,
+		signal: options.signal,
+		timeout: options.timeout,
+	}).then((r) => ({ code: r.code ?? 1, stdout: r.stdout, stderr: Buffer.from(r.stderr) }));
+}
+
+/** 中止信号到来时提前结束等待，底层连接或排队任务完成后结果丢弃 */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(new Error("aborted"));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(new Error("aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+async function runRemote(remote: string, script: string, options: RemoteRunOptions = {}): Promise<RemoteResult> {
+	if (options.signal?.aborted) throw new Error("aborted");
+	if (currentAuth().oneShot) return oneShotRun(remote, script, options);
+	// hostkey 未缓存时先用单次连接完成信任并缓存，下次自然走常驻会话
+	if (currentAuth().password && !storedHostKey(remote)) return oneShotRun(remote, script, options);
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const session = await abortable(ensureResident(remote), options.signal);
+		try {
+			return await session.exec(script, options);
+		} catch (error) {
+			if (!(error instanceof ResidentRetryError) || attempt === 1) throw error;
+		}
+	}
+	throw new Error("远端常驻会话不可用");
+}
+
 // Windows 路径大小写不敏感，比较时统一折叠
 function foldCase(value: string): string {
 	return process.platform === "win32" ? value.toLowerCase() : value;
@@ -741,12 +1299,18 @@ async function remotePathIsDirectory(remote: string, remotePath: string): Promis
 }
 
 async function resolveRemoteGrepTool(remote: string): Promise<"rg" | "grep"> {
+	const key = connectionKey(remote);
+	const cached = grepToolCache.get(key);
+	if (cached) return cached;
 	const output = await execShell(
 		remote,
 		"if command -v rg >/dev/null 2>&1; then printf rg; elif command -v grep >/dev/null 2>&1; then printf grep; else printf none; fi",
 	);
 	const tool = output.toString().trim();
-	if (tool === "rg" || tool === "grep") return tool;
+	if (tool === "rg" || tool === "grep") {
+		grepToolCache.set(key, tool);
+		return tool;
+	}
 	throw new Error("远程未找到 rg 或 grep");
 }
 
@@ -933,18 +1497,20 @@ function createPowerShellReadOps(remote: string, remoteCwd: string, localCwd: st
 function createPowerShellWriteOps(remote: string, remoteCwd: string, localCwd: string): WriteOperations {
 	const toRemote = (p: string) => toRemotePath(p, localCwd, remoteCwd);
 	return {
-		// 内容走 base64 与 stdin，避开命令行长度上限
-		// 必须用 PowerShell 自己的输入管道 $input 收：直接读标准输入（[Console]::In.ReadToEnd 或 OpenStandardInput.Read）
-		// 在数据量上来时会永久卡住（实测 >110KB 必卡在 72KB 处，9KB 级别也偶发丢 EOF）
+		// 内容走协议输入：常驻会话落在临时文件由 $PiSshInput 指定，单次直连时读 $input，均避开命令行长度上限
 		writeFile: async (p, content) => {
+			const target = psQuote(toRemote(p));
 			const base64 = Buffer.from(content, "utf8").toString("base64");
 			const script = [
-				'$b64 = ($input | Out-String).Replace("`r", "").Replace("`n", "")',
-				`if ($b64.Length -ne ${base64.length}) { throw "stdin 只到 $($b64.Length)/${base64.length} 字符" }`,
-				`[IO.File]::WriteAllBytes(${psQuote(toRemote(p))}, [Convert]::FromBase64String($b64))`,
+				"if ($PiSshInput) {",
+				`  [IO.File]::WriteAllBytes(${target}, [IO.File]::ReadAllBytes($PiSshInput))`,
+				"} else {",
+				'  $b64 = ($input | Out-String).Replace("`r", "").Replace("`n", "")',
+				`  if ($b64.Length -ne ${base64.length}) { throw "stdin 只到 $($b64.Length)/${base64.length} 字符" }`,
+				`  [IO.File]::WriteAllBytes(${target}, [Convert]::FromBase64String($b64))`,
+				"}",
 			].join("\n");
-			// 末尾补换行，$input 按行喂进来
-			await execShell(remote, script, Buffer.from(`${base64}\n`, "ascii"));
+			await execShell(remote, script, Buffer.from(content, "utf8"));
 		},
 		mkdir: async (dir) => {
 			await execShell(remote, `[IO.Directory]::CreateDirectory(${psQuote(toRemote(dir))}) | Out-Null`);
@@ -1280,45 +1846,13 @@ async function executeEdit(cwd: string, filePath: string, edits: EditRequest[], 
 	});
 }
 
-/** 原生 ssh 执行（key 认证），输出按块回调 */
-function sshRun(remote: string, cmd: string, options: { onData?: (d: Buffer) => void; signal?: AbortSignal; timeout?: number }): Promise<{ exitCode: number | null }> {
-	return new Promise((resolve, reject) => {
-		const { bin, args, env } = buildSshInvocation(remote, cmd);
-		const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env });
-		let timedOut = false;
-		const timer = options.timeout
-			? setTimeout(() => {
-					timedOut = true;
-					child.kill();
-				}, options.timeout * 1000)
-			: undefined;
-		child.stdout.on("data", (d) => options.onData?.(d));
-		child.stderr.on("data", (d) => options.onData?.(d));
-		child.on("error", (e) => {
-			if (timer) clearTimeout(timer);
-			reject(e);
-		});
-		const onAbort = () => child.kill();
-		options.signal?.addEventListener("abort", onAbort, { once: true });
-		child.on("close", (code) => {
-			if (timer) clearTimeout(timer);
-			options.signal?.removeEventListener("abort", onAbort);
-			if (options.signal?.aborted) reject(new Error("aborted"));
-			else if (timedOut) reject(new Error(`timeout:${options.timeout}`));
-			else resolve({ exitCode: code });
-		});
-	});
-}
-
 function createRemoteBashOps(remote: string, remoteCwd: string, localCwd: string): BashOperations {
 	const toRemote = (p: string) => toRemotePath(p, localCwd, remoteCwd);
 	return {
-		exec: (command, cwd, { onData, signal, timeout }) => {
+		exec: async (command, cwd, { onData, signal, timeout }) => {
 			const cmd = `cd ${JSON.stringify(toRemote(cwd))} && ${command}`;
-			if (currentAuth().password) {
-				return plinkOutput(remote, cmd, { onData, signal, timeout }).then((r) => ({ exitCode: r.code ?? 1 }));
-			}
-			return sshRun(remote, cmd, { onData, signal, timeout });
+			const r = await runRemote(remote, cmd, { onData, signal, timeout });
+			return { exitCode: r.code };
 		},
 	};
 }
@@ -1326,12 +1860,10 @@ function createRemoteBashOps(remote: string, remoteCwd: string, localCwd: string
 function createPowerShellRemoteOps(remote: string, remoteCwd: string, localCwd: string): BashOperations {
 	const toRemote = (p: string) => toRemotePath(p, localCwd, remoteCwd);
 	return {
-		exec: (command, cwd, { onData, signal, timeout }) => {
-			const cmd = remoteScript(`Set-Location -LiteralPath ${psQuote(toRemote(cwd))}\n${command}`);
-			if (currentAuth().password) {
-				return plinkOutput(remote, cmd, { onData, signal, timeout }).then((r) => ({ exitCode: r.code ?? 1 }));
-			}
-			return sshRun(remote, cmd, { onData, signal, timeout });
+		exec: async (command, cwd, { onData, signal, timeout }) => {
+			const cmd = `Set-Location -LiteralPath ${psQuote(toRemote(cwd))}\n${command}`;
+			const r = await runRemote(remote, cmd, { onData, signal, timeout, format: true });
+			return { exitCode: r.code };
 		},
 	};
 }
@@ -1463,6 +1995,7 @@ async function executePowerShellGrep(ssh: SshTarget, localCwd: string, params: u
 	};
 	const outputLines: string[] = [];
 	for (const match of matches) {
+		if (signal?.aborted) throw new Error("Operation aborted");
 		const relative = formatPath(match.path);
 		if (context === 0) {
 			outputLines.push(`${relative}:${match.line}: ${match.text}`);
@@ -1546,6 +2079,8 @@ export default function (pi: ExtensionAPI) {
 	let configuredTarget = false;
 	// 启动参数只在 session_start 读一次，之后每次重算都复用
 	let sshFlag: string | undefined;
+	// 每个扩展实例一份标识，常驻会话与探测缓存按实例隔离
+	const owner = randomBytes(6).toString("hex");
 
 	// 工具执行期间把本会话的连接参数放进 async 上下文，多会话并行时不会互串
 	const registerTool = (tool: Parameters<ExtensionAPI["registerTool"]>[0]): void => {
@@ -1556,7 +2091,7 @@ export default function (pi: ExtensionAPI) {
 				await applySelection(false);
 				const ssh = resolvedSsh;
 				if (!ssh) return execute(...args);
-				return authStore.run(ssh.auth, () => execute(...args));
+				return authStore.run(ssh.auth, () => abortStore.run(args[2], () => execute(...args)));
 			}) as typeof execute,
 		});
 	};
@@ -1574,6 +2109,7 @@ export default function (pi: ExtensionAPI) {
 		if (!remote) {
 			if (!resolvedSsh) return;
 			resolvedSsh = null;
+			stopResident(owner);
 			stopUpstream();
 			sessionCtx?.ui.setStatus("ssh", undefined);
 			if (announce) sessionCtx?.ui.notify("已切回本地执行", "info");
@@ -1589,23 +2125,28 @@ export default function (pi: ExtensionAPI) {
 		const sep = !configured && arg ? arg.indexOf(":") : -1;
 		const suffix = arg && sep >= 0 ? arg.slice(sep + 1) : "";
 		const portOnly = sep >= 0 && /^\d+$/.test(suffix);
+		stopResident(owner);
 		const auth: SshAuth = configured
 			? {
 					port: String(configured.port),
 					password: configured.password || undefined,
 					keyFile: configured.keyFile || undefined,
 					shell: configured.shell,
+					owner,
 				}
 			: {
 					port: portOnly ? suffix : undefined,
 					password: process.env.PI_WEB_SSH_PASSWORD || undefined,
 					shell: process.env.PI_WEB_SSH_SHELL === "powershell" ? "powershell" : "bash",
+					owner,
 				};
 		Object.assign(processAuth, auth);
 		auth.baselineShell = configured?.shell;
 		processAuth.baselineShell = configured?.shell;
 		await authStore.run(auth, async () => {
 			try {
+				// 建连探测走单次连接，常驻会话留到首个工具调用时再起
+				auth.oneShot = true;
 				// 先认准远端真实 shell，再探路径，否则 PowerShell 远端会被当成 Linux 发 bash 命令
 				auth.shell = await detectRemoteShell(remote, auth);
 				processAuth.shell = auth.shell;
@@ -1622,6 +2163,7 @@ export default function (pi: ExtensionAPI) {
 						sessionCtx?.ui.notify(`远端没有工作路径 ${configured.workPath}，改用 ${remoteCwd}`, "error");
 					}
 				}
+				delete auth.oneShot;
 				resolvedSsh = {
 					remote,
 					remoteCwd,
@@ -1634,7 +2176,9 @@ export default function (pi: ExtensionAPI) {
 				if (announce) ui?.notify(`SSH mode: ${remote}:${resolvedSsh.remoteCwd}${shellLabel}`, "info");
 				console.log(`[pi-web] SSH connected: ${remote}:${resolvedSsh.remoteCwd}${shellLabel}`);
 			} catch (error) {
+				delete auth.oneShot;
 				resolvedSsh = null;
+				stopResident(owner);
 				const detail = error instanceof Error ? error.message : String(error);
 				console.error(`[pi-web] SSH failed: ${detail}`);
 				sessionCtx?.ui.notify(`SSH 连接失败（${detail}），已拒绝本地执行`, "error");
@@ -1802,6 +2346,7 @@ export default function (pi: ExtensionAPI) {
 
 	// 会话销毁时释放常驻连接
 	pi.on("session_shutdown", () => {
+		stopResident(owner);
 		stopUpstream();
 	});
 
