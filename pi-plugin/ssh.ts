@@ -68,6 +68,12 @@ interface SshAuth {
 }
 
 const authStore = new AsyncLocalStorage<SshAuth>();
+// 工具执行的中止信号：SDK 的文件类 ops 接口不带 signal，用上下文传给底层 execShell
+const abortStore = new AsyncLocalStorage<AbortSignal | undefined>();
+
+function currentSignal(): AbortSignal | undefined {
+	return abortStore.getStore();
+}
 
 // 会话状态提示用到的扩展上下文部分
 interface UiBridge {
@@ -306,7 +312,7 @@ function asStdinTimeout(error: unknown, timeout: number | undefined): unknown {
 async function execShell(remote: string, script: string, input?: Buffer): Promise<Buffer> {
 	const timeout = input ? STDIN_TIMEOUT_SEC : undefined;
 	try {
-		const r = await runRemote(remote, script, { input, timeout });
+		const r = await runRemote(remote, script, { input, timeout, signal: currentSignal() });
 		if (r.code !== 0) {
 			const stderr = r.stderr.toString().trim();
 			// 失败原因可能在 stdout，两者都带上才能定位
@@ -748,9 +754,10 @@ class ResidentSession {
 	}
 
 	exec(script: string, options: RemoteRunOptions): Promise<RemoteResult> {
+		if (options.signal?.aborted) return Promise.reject(new Error("aborted"));
 		const task = this.queue.then(() => this.run(script, options));
 		this.queue = task.then(() => undefined, () => undefined);
-		return task;
+		return abortable(task, options.signal);
 	}
 
 	private scheduleIdle(): void {
@@ -1068,12 +1075,33 @@ function oneShotRun(remote: string, script: string, options: RemoteRunOptions): 
 	}).then((r) => ({ code: r.code ?? 1, stdout: r.stdout, stderr: Buffer.from(r.stderr) }));
 }
 
+/** 中止信号到来时提前结束等待，底层连接或排队任务完成后结果丢弃 */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(new Error("aborted"));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(new Error("aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
 async function runRemote(remote: string, script: string, options: RemoteRunOptions = {}): Promise<RemoteResult> {
+	if (options.signal?.aborted) throw new Error("aborted");
 	if (currentAuth().oneShot) return oneShotRun(remote, script, options);
 	// hostkey 未缓存时先用单次连接完成信任并缓存，下次自然走常驻会话
 	if (currentAuth().password && !storedHostKey(remote)) return oneShotRun(remote, script, options);
 	for (let attempt = 0; attempt < 2; attempt++) {
-		const session = await ensureResident(remote);
+		const session = await abortable(ensureResident(remote), options.signal);
 		try {
 			return await session.exec(script, options);
 		} catch (error) {
@@ -1967,6 +1995,7 @@ async function executePowerShellGrep(ssh: SshTarget, localCwd: string, params: u
 	};
 	const outputLines: string[] = [];
 	for (const match of matches) {
+		if (signal?.aborted) throw new Error("Operation aborted");
 		const relative = formatPath(match.path);
 		if (context === 0) {
 			outputLines.push(`${relative}:${match.line}: ${match.text}`);
@@ -2062,7 +2091,7 @@ export default function (pi: ExtensionAPI) {
 				await applySelection(false);
 				const ssh = resolvedSsh;
 				if (!ssh) return execute(...args);
-				return authStore.run(ssh.auth, () => execute(...args));
+				return authStore.run(ssh.auth, () => abortStore.run(args[2], () => execute(...args)));
 			}) as typeof execute,
 		});
 	};
