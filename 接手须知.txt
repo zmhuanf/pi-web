@@ -11,7 +11,7 @@ agegr-main 只 fetch 上游 main，不推不 checkout；origin/agegr-main 另存
 本机 NODE_ENV=production，裸 npm install 跳 devDependencies，只许 npm install --include=dev；依赖环境归人工，禁止私自 npm ci 或清 node_modules（Windows EPERM 会半删）
 无 DEFAULT_TOOL_PRESET（preferences.ts 已删），工具跟随 settings.json 的 defaultTools；本机只有 read/powershell/edit/write
 本地端口 30142（AGENTS.md 的 30141 是上游值）；build 走 --webpack 且重定向 USERPROFILE；start 指向 bin/zmhuanf/ssh-launcher.js；package-lock 走 npmmirror、部分 devDeps 高于上游，改前问人
-SSH 模式：npm run start -- --ssh user@host[:/path|:port] [--pass x] [--ps|--bash]，extensions 里的 ssh.ts 接管远端工具；--ps 走 powershell -EncodedCommand、文件 base64 直传、盘符冒号编成路径段，isSshPowerShell 决定工具名；扩展每会话一次工厂调用，闭包变量按会话独立，模块级 authStore/processAuth 跨会话共享，会话级状态必须走闭包或传参（会话 id 用 ctx.sessionManager.getSessionId()）
+SSH 模式：npm run start -- --ssh user@host[:/path|:port] [--pass x] [--ps|--bash]，extensions 里的 ssh.ts 接管远端工具；--ps 走 powershell -EncodedCommand、文件 base64 直传、盘符冒号编成路径段，isSshPowerShell 决定工具名；扩展每会话一次工厂调用，闭包变量按会话独立，模块级 authStore/processAuth 跨会话共享，会话级状态必须走闭包或传参（会话 id 用 ctx.sessionManager.getSessionId()）；远端 PowerShell 常驻 loop 外层 $ErrorActionPreference 保持 Stop，命令块内临时 Continue，且不能用 $? 判退出码（重定向+管道后恒 True），用 $LASTEXITCODE、为 0 时 $Error[0] 非 NativeCommandError 才判失败
 本地功能（删改前先确认需求）：用量（桌面 已用/上限 (百分比)、移动端 百分比）、老对话用量、跟随按钮、最后一条思考内联防闪烁、编辑工具默认展开、最后一轮处理详情仅本次有实时输出时展开
 useAgentSession 无本地 thinkingLevel state，MessageView 工具卡默认展开只做 useState 初值，勿恢复强制对齐后端
 ask_user 仅普通工具会话启用，输入非空 questions 列表、返回 answers 列表且每项仅 questionIndex（从 1 开始）与 answer；source 仅用于界面回传校验；推荐编号静默兼容数字和字符串，选项原文优先避免二次归一化歧义；跳过返回按你推荐的来，停止不算跳过；这些兼容和界面行为不注入工具提示词；1 起始题号是写进 description 的数据契约；description/promptSnippet/options 描述含 Skip|custom|按你推荐的来 会挂测试
