@@ -390,7 +390,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     openExtensionUiCount, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis,
     extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, webCardWaits, webCardFallbacks, webCardsRevision,
     handleExtensionUiRequest, removeExtensionDialog, extensionUiConnected, dropExtensionUiRequests, applyExtensionDisplays,
-    sendExtensionCustomInput, answerWebCard, messageWebCard, fallBackWebCard,
+    sendExtensionCustomInput, resizeExtensionCustomUi, answerWebCard, messageWebCard, fallBackWebCard,
   } = useExtensionUi({ sessionIdRef, addNotice, onAttentionNeeded, chatInputRef: opts.chatInputRef });
   // The id commands go to, as state: a fresh composer's session has one before the page's
   // `session` does (its first prompt may still be out, held by a command's custom UI).
@@ -448,7 +448,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // Set once loadSession exists below: a model switch reloads the session.
   const loadSessionRef = useRef<(sid: string, showLoading?: boolean, includeState?: boolean) => Promise<unknown>>(async () => false);
   const {
-    modelNames, modelList, modelError, modelsMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList,
+    modelNames, modelList, modelsListed, modelError, modelsMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList,
     modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, newSessionThinkingLevel,
     newSessionDefaultModel, savedDefaultThinkingLevel, currentModel, displayModel, displayThinkingLevel, modelSwitching,
     newSessionModelOverrideRef, thinkingLevelOverrideRef,
@@ -834,7 +834,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, before?: string | null, options?: { tail?: number; signal?: AbortSignal }) => {
     try {
-      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });
+      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", deferUploads: "1" });
       if (leafId) params.set("leafId", leafId);
       // Page upward: ask the server for the `tail` ancestors preceding `before`,
       // then prepend them. Omitting `before` fetches the most-recent `tail`.
@@ -1375,7 +1375,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const idleReadAfterBashRef = useRef<string | null>(null);
   const readIdleMessages = useCallback(async (sid: string) => {
     // `tail` counts user and assistant entries: 1 reads from the newest of them to the leaf.
-    const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tail: "1" });
+    const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", deferUploads: "1", tail: "1" });
     const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/context?${params}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const { context, leafId } = await res.json() as { context: SessionData["context"]; leafId?: string | null };
@@ -1433,6 +1433,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         closeEvents();
         deleteSessionViewSnapshot(sid);
         onSessionEnded?.(sid);
+        return;
+      }
+      case "session_replaced": {
+        // An extension command's ctx.newSession() (#2155): the page goes to the new session as
+        // after a fork, the composer's draft with it; this session closes once the command ends.
+        const sid = sessionIdRef.current;
+        if (!sid || event.sessionId !== sid || typeof event.newSessionId !== "string" || !event.newSessionId) return;
+        endedSessionRef.current = sid;
+        cancelEventStreamGrace();
+        closeEvents();
+        const input = opts.chatInputRef?.current;
+        if (input) input.rekeyDraft(sid, event.newSessionId);
+        else rekeyDraft(sid, event.newSessionId);
+        onSessionForked?.(event.newSessionId);
         return;
       }
       case "connected": {
@@ -1787,7 +1801,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         removeExtensionDialog(event.id);
         break;
     }
-  }, [addNotice, applyExtensionDisplays, applyLiveUsage, cancelEventStreamGrace, closeEvents, dispatch, extensionUiConnected, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage, syncLiveModel]);
+  }, [addNotice, applyExtensionDisplays, applyLiveUsage, cancelEventStreamGrace, closeEvents, dispatch, extensionUiConnected, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onSessionForked, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage, syncLiveModel]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
@@ -2671,11 +2685,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   return {
     // State
     data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, streamingStore,
-    agentRunning, modelNames, modelList, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
+    agentRunning, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats, autoCompactionEnabled,
     slashCommands, slashCommandsLoading, queuedMessages,
-    notices, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput,
+    notices, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi,
     webCardWaits, webCardFallbacks, webCardsRevision, answerWebCard, messageWebCard, fallBackWebCard, commandSessionId,
     isAutoModelSelection: isNew && newSessionModel === null,
     isAutoThinkingSelection: isNew && newSessionThinkingLevel === null,

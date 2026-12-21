@@ -47,7 +47,8 @@ const noUnitCutEllipsis = {
 const eslintConfig = [
   // demo/ is a separate Next.js project with its own lint config.
   // pi-plugin/ holds pi extensions, outside this project's type and lint scope.
-  { ignores: ["demo/**", ".claude/**", "pi-plugin/**"] },
+  // site/scene/dist/ is the home page scene's generated bundle.
+  { ignores: ["demo/**", ".claude/**", "pi-plugin/**", "site/scene/dist/**"] },
   ...coreWebVitals,
   ...typescript,
   {

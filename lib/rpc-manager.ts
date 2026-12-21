@@ -14,7 +14,7 @@ import {
 import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, resolveSessionPath } from "./session-reader";
 import { realPathOrResolved } from "./paths";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
-import { notifySessionComplete } from "./web-push";
+import { notifySessionComplete, notifySessionWaiting } from "./web-push";
 import type {
   SessionEntry,
   SessionInfo,
@@ -1108,6 +1108,11 @@ export async function startRpcSession(
           console.error("[pi-web] failed to send completion push:", error instanceof Error ? error.message : error);
         });
       },
+      onAwaitingInput: (waitingSessionId, sessionName, requestId, message) => {
+        void notifySessionWaiting(waitingSessionId, sessionName, requestId, message).catch((error) => {
+          console.error("[pi-web] failed to send waiting push:", error instanceof Error ? error.message : error);
+        });
+      },
       suppressCompletionNotifications: Boolean(subagentResources) || isSideChat,
       ...(subagentResources
         ? { onDirectTurnSettled: (aborted: boolean) => SUBAGENT_CONTROLLER.settleDirectTurn(inner.sessionId, aborted) }
@@ -1115,6 +1120,13 @@ export async function startRpcSession(
       ...(mcpHost ? { mcpHost } : {}),
       ...(chatOnlyExtensionModel ? { chatOnlyExtensionModel } : {}),
       sideChat: isSideChat,
+      // An extension command's ctx.newSession(): a session of its own, started as any other (#2155).
+      ...(subagentResources || isSideChat || chatOnly
+        ? {}
+        : {
+          startNewSession: async (newSessionId: string, newSessionFile: string, newOptions: RpcSessionStartOptions) =>
+            (await startRpcSession(newSessionId, newSessionFile, undefined, newOptions)).session,
+        }),
       // A subagent's or side chat's tab would say again what its parent's page said.
       ...(subagentResources || isSideChat ? {} : { startupIssues: limitStartupNotices(startupIssues) }),
       ...(switchToDeferredModel && deferredModel
