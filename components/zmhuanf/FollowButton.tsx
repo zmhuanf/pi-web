@@ -1,18 +1,18 @@
 "use client";
 
-import { useI18n } from "@/hooks/useI18n";
 
 const MOBILE_ICON_BUTTON_SIZE = 36;
 
 // 顶部栏跟随开关：点亮态表示追踪输出，点击强制切换
 export function FollowButton({ following, onToggle, mobile = false }: { following: boolean; onToggle: () => void; mobile?: boolean }) {
-  const { t } = useI18n();
+  const label = following ? "跟随中" : "跟随";
+  const title = following ? "停止跟随输出" : "跟随最新输出";
   return (
     <button
       type="button"
       onClick={onToggle}
-      title={t(following ? "follow.titleActive" : "follow.titleInactive")}
-      aria-label={t(following ? "follow.titleActive" : "follow.titleInactive")}
+      title={title}
+      aria-label={title}
       aria-pressed={following}
       className={mobile ? "mobile-follow-toggle" : undefined}
       style={{
@@ -36,7 +36,7 @@ export function FollowButton({ following, onToggle, mobile = false }: { followin
         <path d="m6 11 6 6 6-6" />
         <path d="M19 21H5" />
       </svg>
-      {!mobile && <span>{t(following ? "follow.active" : "follow.inactive")}</span>}
+      {!mobile && <span>{label}</span>}
     </button>
   );
 }

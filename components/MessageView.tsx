@@ -1386,10 +1386,10 @@ function ToolCallBlock({ block, result, notRun, duration, startedAt, clock, defa
         <CodemodeCallList calls={codemode.calls} omitted={codemode.omitted} divider={divider} />
       )}
 
-      {/* ── Result images — always visible, independent of the collapsed details ── */}
-      {resultImages.length > 0 && <ResultImages images={resultImages} isError={isError} />}
+      {/* ── Expanded: result images ── */}
+      {expanded && resultImages.length > 0 && <ResultImages images={resultImages} isError={isError} />}
 
-      {/* ── The model saw a placeholder for the image above: shown collapsed too, as pi's TUI does ── */}
+      {/* ── The model saw a placeholder for the result's image: shown collapsed too, as pi's TUI does ── */}
       {imageUnsupportedBy && (
         <div
           data-image-unsupported-notice
@@ -1420,6 +1420,13 @@ function ToolCallBlock({ block, result, notRun, duration, startedAt, clock, defa
         </div>
       )}
 
+      {/* ── Expanded: the result's applied diff ── */}
+      {expanded && resultDiff && !patchFiles && (
+        <PairedDiffResult
+          diff={resultDiff}
+        />
+      )}
+
       {/* ── Paired result — only shown when expanded ── */}
       {expanded && result && patchFiles && isError && (
         <PairedResult
@@ -1428,19 +1435,13 @@ function ToolCallBlock({ block, result, notRun, duration, startedAt, clock, defa
           isError={isError}
         />
       )}
-      {expanded && result && !patchFiles && !codemodeRunning && (
-        resultDiff ? (
-          <PairedDiffResult
-            diff={resultDiff}
-          />
-        ) : (!resultIsEmpty || resultImages.length === 0) && (
-          <PairedResult
-            text={resultText ?? ""}
-            isEmpty={resultIsEmpty}
-            isError={isError}
-            pending={pending}
-          />
-        )
+      {expanded && result && !patchFiles && !codemodeRunning && !resultDiff && (!resultIsEmpty || resultImages.length === 0) && (
+        <PairedResult
+          text={resultText ?? ""}
+          isEmpty={resultIsEmpty}
+          isError={isError}
+          pending={pending}
+        />
       )}
       </>)}
       {expanded && result && resultFooter}
@@ -1467,10 +1468,12 @@ function PairedDiffResult({ diff }: {
   );
 }
 
-function SplitPatchView({ text }: { text: string }) {
+// noToolHeader: no tool header names the file (a patch in a reply), so a
+// one-file patch shows its --- / +++ paths above the columns when it has any.
+export function SplitPatchView({ text, noToolHeader = false }: { text: string; noToolHeader?: boolean }) {
   const files = useMemo(() => parseUnifiedPatch(text), [text]);
   if (!files) return <PatchTextView text={text} />;
-  return <SplitFilesView files={files} />;
+  return <SplitFilesView files={files} noToolHeader={noToolHeader} />;
 }
 
 /** Two code columns side by side, or one column of patch lines. */
@@ -1482,14 +1485,15 @@ export type PatchDiffLayout = "split" | "stacked";
  * — a removed line above the line that replaces it, each with its own number —
  * the way the file viewer's diff has always been drawn. See `unifiedDiffLines()`.
  */
-function SplitFilesView({ files }: { files: SplitDiffFile[] }) {
+function SplitFilesView({ files, noToolHeader = false }: { files: SplitDiffFile[]; noToolHeader?: boolean }) {
   const layout: PatchDiffLayout = useIsMobile() ? "stacked" : "split";
-  return <PatchDiffFiles files={files} layout={layout} />;
+  return <PatchDiffFiles files={files} layout={layout} noToolHeader={noToolHeader} />;
 }
 
-export function PatchDiffFiles({ files, layout }: { files: SplitDiffFile[]; layout: PatchDiffLayout }) {
+export function PatchDiffFiles({ files, layout, noToolHeader = false }: { files: SplitDiffFile[]; layout: PatchDiffLayout; noToolHeader?: boolean }) {
   const { t } = useI18n();
-  const showFileHeaders = files.length > 1;
+  const multipleFiles = files.length > 1;
+  const showHeader = (file: SplitDiffFile) => multipleFiles || (noToolHeader && Boolean(file.oldPath || file.newPath));
 
   return (
     <div style={{ maxHeight: 560, overflowY: "auto", overflowX: "hidden", background: "var(--bg)" }}>
@@ -1505,7 +1509,7 @@ export function PatchDiffFiles({ files, layout }: { files: SplitDiffFile[]; layo
             lineHeight: 1.55,
           }}
         >
-          {showFileHeaders && layout === "split" && (
+          {showHeader(file) && layout === "split" && (
             <div
               style={{
                 display: "grid",
@@ -1517,12 +1521,13 @@ export function PatchDiffFiles({ files, layout }: { files: SplitDiffFile[]; layo
                 borderBottom: "1px solid var(--border)",
               }}
             >
-               <SplitDiffHeader title={file.oldPath || t("i18n.before")} side="left" />
-               <SplitDiffHeader title={file.newPath || t("i18n.after")} side="right" />
+               {/* A missing path beside a present one is a file added or deleted. */}
+               <SplitDiffHeader title={file.oldPath || t(file.newPath ? "i18n.newFile" : "i18n.before")} side="left" />
+               <SplitDiffHeader title={file.newPath || t(file.oldPath ? "i18n.deletedFile" : "i18n.after")} side="right" />
             </div>
           )}
 
-          {showFileHeaders && layout === "stacked" && stackedFilePath(file) && (
+          {showHeader(file) && layout === "stacked" && stackedFilePath(file) && (
             <div
               title={stackedFilePath(file)}
               style={{
