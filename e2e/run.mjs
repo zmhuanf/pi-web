@@ -12,6 +12,7 @@ import { chromium } from "playwright";
 import {
   checkElementPick,
   checkFilePanel,
+  checkMarkdownContents,
   checkLargeHtmlStorage,
   elementPickFixture,
   elementPickOtherFixture,
@@ -22,20 +23,28 @@ import {
 import { cardModuleSource, checkExtensionDialogSizing, checkExtensionDialogs, extensionSource } from "./extension-dialog.mjs";
 import { checkChatAppearance } from "./chat-appearance.mjs";
 import { checkChatBidi } from "./chat-bidi.mjs";
-import { checkComposerFastTyping, checkComposerFocus } from "./composer-focus.mjs";
+import { checkComposerFastTyping, checkComposerFocus, checkComposerPageKeys } from "./composer-focus.mjs";
 import { checkCodeBackground } from "./code-background.mjs";
+import { checkFoldsFromAnywhere } from "./fold-in-place.mjs";
+import { checkMinimapPreviewOpensAtReadingTurn } from "./minimap-preview.mjs";
+import { checkLongCards, longCardsEntries } from "./long-cards.mjs";
 import { checkStreamingMetrics } from "./streaming-metrics.mjs";
 import { checkModelDiscovery } from "./model-discovery.mjs";
 import { checkModelOrder } from "./model-order.mjs";
 import { checkModelContext } from "./model-context.mjs";
+import { checkProviderKey } from "./provider-key.mjs";
 import { checkModelSelector } from "./model-selector.mjs";
-import { checkFilesPlacement, checkPanelSizes, showSidebarSessions } from "./sidebar.mjs";
+import { checkFilesPlacement, checkPanelSizes, checkRowButtonFocus, checkSavedLayout, showSidebarSessions } from "./sidebar.mjs";
 import { checkSessionNavigation } from "./session-navigation.mjs";
+import { checkSessionSwipe } from "./session-swipe.mjs";
 import { checkProjectNavigation, createProjectNavigationFixtures } from "./project-navigation.mjs";
 import { checkDirectoryPicker, createDirectoryPickerFixtures } from "./directory-picker.mjs";
 import { checkMissingCwdFork, createMissingCwdForkFixtures } from "./missing-cwd-fork.mjs";
 import { checkMissingCwdNewSession, createMissingCwdNewSessionFixtures } from "./missing-cwd-new-session.mjs";
 import { checkThemes } from "./themes.mjs";
+import { checkBackButton } from "./back-button.mjs";
+import { checkPublishedPreviewId } from "./proxy-bypass.mjs";
+import { checkQuoteFilePreview, checkQuoteSelection } from "./quote-selection.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const mode = process.env.E2E_SERVER_MODE || "dev";
@@ -64,6 +73,7 @@ const COMPACTED = "e2e-compacted-session";
 const APPEND = "e2e-external-append-session";
 const CODE_BACKGROUND = "e2e-code-background";
 const SHAPE = "e2e-turn-shape-session";
+const LONG_CARDS = "e2e-long-cards";
 const text = (i) => `E2E message ${String(i).padStart(4, "0")}`;
 const shapeAnswer = (i) => `E2E shape answer ${String(i).padStart(3, "0")}`;
 const ids = (start, end) => Array.from({ length: end - start }, (_, i) => `e${start + i}`);
@@ -135,6 +145,7 @@ try {
     shapeMessage("assistant", [{ type: "text", text: shapeAnswer(i) }]);
   }
   writeSession(SHAPE, shapeEntries);
+  writeSession(LONG_CARDS, longCardsEntries(timestamp));
   writeSession(BRANCH, [
     message("root", null, "user", "Branch root"),
     message("old", "root", "assistant", "Inactive branch answer"),
@@ -154,8 +165,8 @@ try {
     message("answer", "result", "assistant", [
       { type: "thinking", thinking: "" },
       { type: "thinking", thinking: "E2E follow-up reasoning\nFollow-up thinking details." },
-      { type: "text", text: "E2E process note" },
-      { type: "thinking", thinking: "E2E final reasoning\nFinal thinking details." },
+      { type: "text", text: "E2E process note\n\n```text\n" + "E2E long fence line\n".repeat(100) + "```" },
+      { type: "thinking", thinking: "E2E final reasoning\nFinal thinking details." + "\nOne more line of it.".repeat(100) },
       { type: "text", text:
         "E2E final answer\n```js\nconsole.log('E2E code');\n```\n\n"
         + "| Kind | " + "Long headings should wrap without stretching the table. ".repeat(8) + " |\n| --- | --- |\n"
@@ -227,7 +238,9 @@ try {
   const port = probe.address().port;
   await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
   const base = `http://127.0.0.1:${port}`;
-  server = spawn(process.execPath, [join(root, "node_modules/next/dist/bin/next"), mode, "-H", "127.0.0.1", "-p", String(port)], {
+  // Production goes through the entry every start uses.
+  const entry = mode === "start" ? "bin/next-server.js" : "node_modules/next/dist/bin/next";
+  server = spawn(process.execPath, [join(root, entry), mode, "-H", "127.0.0.1", "-p", String(port)], {
     cwd: root,
     env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1" },
     stdio: ["ignore", "pipe", "pipe"],
@@ -266,12 +279,13 @@ try {
     const response = await fetch(`${base}/api/sessions`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
     if (response?.ok) {
       const { sessions } = await response.json();
-      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, SHAPE, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, projectNavigation.id, missingCwdFork.id, missingCwdFork.worktreeId, missingCwdFork.repoChatId, ...missingCwdNewSession.ids].sort());
+      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, SHAPE, LONG_CARDS, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, projectNavigation.id, missingCwdFork.id, missingCwdFork.worktreeId, missingCwdFork.repoChatId, ...missingCwdNewSession.ids].sort());
       break;
     }
     assert.ok(Date.now() < deadline, "Server readiness timed out; see server.log");
     await delay(250);
   }
+  if (mode === "start") await checkPublishedPreviewId({ root, port });
 
   const detail = await api(`/api/sessions/${LONG}?deferThinking=1&deferMedia=1`);
   assert.deepEqual(detail.context.entryIds, ids(4950, 5000));
@@ -541,6 +555,10 @@ try {
     }
     await page.screenshot({ path: join(artifacts, `history-${viewport.width}.png`) });
 
+    if (viewport.width > 600) {
+      await checkMinimapPreviewOpensAtReadingTurn(page, { url: `${base}/?session=${SHAPE}`, lastAnswer: shapeAnswer(39) });
+    }
+
     // A landing in a window wider than the loaded messages, after a re-read,
     // on a session whose page starts inside a turn: the leading segment is a
     // Process details group that the landing rebuilds under its user anchor.
@@ -568,12 +586,31 @@ try {
         }
         assert.ok(await page.locator(".transcript-rows > *").count() > rowsBeforePaging * 2,
           "Two older pages must widen the rendered window");
-        // A `!` command ends a run and the history is read again: the loaded
-        // messages fall back to one page while the window keeps its wider size.
-        const reread = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/sessions/${SHAPE}`);
-        await page.locator(".chat-input-textarea").fill("!echo e2e");
-        await page.locator(".chat-input-textarea").press("Control+Enter");
-        await reread;
+        // A `!` command ends a run and the history is read again. Under a reader
+        // who scrolled up the older pages stay, and their row with them.
+        const rereadAfter = async (command) => {
+          const reread = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/sessions/${SHAPE}`);
+          await page.locator(".chat-input-textarea").fill(command);
+          await page.locator(".chat-input-textarea").press("Control+Enter");
+          await reread;
+        };
+        const place = () => page.locator(".transcript-rows").evaluate((rows) => {
+          const top = rows.closest(".scrollbar-subtle").getBoundingClientRect().top;
+          const row = Array.from(rows.children).find((child) => child.dataset.entryId && child.getBoundingClientRect().bottom > top + 1);
+          return { entry: row?.dataset.entryId, offset: row && Math.round(row.getBoundingClientRect().top - top) };
+        });
+        const placeBefore = await place();
+        await rereadAfter("!echo e2e");
+        await page.waitForTimeout(300);
+        assert.deepEqual(await place(), placeBefore, "A run's end must leave a reader who scrolled up where they are");
+        // At the end the loaded messages fall back to one page, while the window
+        // keeps its wider size.
+        await page.locator(".transcript-rows").evaluate((rows) => new Promise((resolve) => {
+          const container = rows.closest(".scrollbar-subtle");
+          container.addEventListener("scroll", resolve, { once: true });
+          container.scrollTop = container.scrollHeight;
+        }));
+        await rereadAfter("!echo e2e again");
         await page.waitForFunction((rows) => document.querySelectorAll(".transcript-rows > *").length <= rows + 2, rowsBeforePaging);
         // The loaded page starts with a Process details group (no entry id) and
         // then the turn's answer row.
@@ -704,6 +741,13 @@ try {
     assert.ok(processText.indexOf("E2E process note") < processText.indexOf("E2E final reasoning"));
     assert.equal(processText.split("E2E final reasoning").length - 1, 1);
     assert.ok(!(await finalMessage.last().innerText()).includes("E2E final reasoning"));
+    await checkFoldsFromAnywhere(page, thinking.last(), { block: "[data-thinking]", what: "long thinking" });
+    // The only fence in there; its text is gone once folded.
+    const longFence = page.locator("[data-process-details] .markdown-code-block");
+    await checkFoldsFromAnywhere(page, longFence.locator(".markdown-code-fold"), { block: ".markdown-code-block", what: "a long code block" });
+    await checkLongCards(page, { url: `${base}/?session=${LONG_CARDS}` });
+    await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: /^Process details/ }).click();
     await page.getByText("echo E2E tool output", { exact: true }).waitFor();
     await page.getByRole("button", { name: /bash.*echo E2E tool output/ }).click();
     await page.getByText("E2E tool output", { exact: true }).waitFor();
@@ -807,6 +851,7 @@ try {
     await checkExtensionDialogSizing(page, viewport.width);
     await checkComposerFocus(page, { base, sessionId: RICH });
     await checkComposerFastTyping(page, { base, sessionId: RICH });
+    await checkComposerPageKeys(page, { base, sessionId: LONG });
     if (viewport.width > 600) {
       await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
       await page.locator(".markdown-code-block pre").waitFor();
@@ -830,6 +875,7 @@ try {
       await checkFilesPlacement(page);
       console.log("PASS: files below the sessions by default, tabs from Settings and back");
       await checkModelDiscovery(page);
+      await checkProviderKey(page);
     }
     await checkModelContext(page);
     await checkModelOrder(page);
@@ -846,6 +892,8 @@ try {
     context = undefined;
     page = undefined;
   }
+  // One session more would push the ones below out of the sidebar's first rows.
+  await deleteSession(LONG_CARDS);
   // Last, in its own context and tabs, so the checks above run as before. It
   // restores the sidebar state (pins, archive) and deletes the fork it makes.
   await checkSessionNavigation({
@@ -858,11 +906,24 @@ try {
     deleteSession,
   });
   await checkProjectNavigation({ browser, base, artifacts, fixture: projectNavigation, otherSessionId: BRANCH, api, post });
+  await checkSessionSwipe({ browser, base, session: BRANCH });
   await checkDirectoryPicker({ browser, base, fixture: directoryPicker });
   await checkMissingCwdFork({ browser, base, artifacts, fixture: missingCwdFork, api, deleteSession });
   await checkMissingCwdNewSession({ browser, base, artifacts, fixture: missingCwdNewSession, api });
   await checkPanelSizes({ browser, base, project });
+  await checkRowButtonFocus({ browser, base, session: BRANCH });
+  await checkSavedLayout({ browser, base, project, session: { id: BRANCH, text: "Active branch answer" } });
   await checkThemes({ browser, base, artifacts });
+  await checkQuoteSelection({ browser, base, session: { id: BRANCH, text: "Active branch answer" } });
+  await checkQuoteFilePreview({ browser, base, project, sessionId: BRANCH });
+  await checkMarkdownContents({ browser, base, project, sessionId: BRANCH, artifacts });
+  await checkBackButton({
+    browser,
+    base,
+    artifacts,
+    a: { id: BRANCH, entry: "new" },
+    b: { id: CODE_BACKGROUND, entry: "answer" },
+  });
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

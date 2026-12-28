@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { dropPageEntries } from "@/lib/back-entries";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useTheme } from "@/hooks/useTheme";
@@ -727,7 +729,7 @@ function usePhoneSettingsLevel(isPhone: boolean, openAtHome: boolean) {
   const dropHistory = useCallback(() => {
     const pushed = pushedRef.current;
     pushedRef.current = 0;
-    if (pushed > 0) window.history.go(-pushed);
+    if (pushed > 0) dropPageEntries(pushed);
   }, []);
 
   return { level, levelRef, enter, goUp, dropHistory };
@@ -789,6 +791,12 @@ export function SettingsPanel({
     dropHistory();
     closeSettings();
   }, [closeSettings, dropHistory, t]);
+  // The system Back: up a level, as the header's Back, then out of Settings.
+  // Held at every level, so the entries under Settings' own ones stay put.
+  useBackToClose(isPhone, () => {
+    if (phone.level === "home") onClose();
+    else goUpPhoneLevel();
+  });
   const sectionLabel = sections.find((item) => item.id === section)?.label ?? t("settings.title");
   // Named by the detail's active row (ConfigSidebarItem); none until one reports.
   const [detailTitle, setDetailTitle] = useState<string | null>(null);

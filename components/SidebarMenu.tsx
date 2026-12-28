@@ -1,13 +1,15 @@
 "use client";
 
-import { Children, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type Ref, type SyntheticEvent } from "react";
+import { Children, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type Ref, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import { CheckIcon } from "./SidebarIcons";
 
 /**
  * The session sidebar's popup menu: a row's ⋯ or right-click menu, a project
  * group's menu; also the project and worktree menus of the files tab and of
- * the bar above a fresh composer (components/ProjectWorktreePicker.tsx). On a
+ * the bar above a fresh composer (components/ProjectWorktreePicker.tsx) and a
+ * Markdown preview's contents (components/MarkdownContentsButton.tsx). On a
  * desktop it is a small menu placed at a point or beside a button; on a phone
  * (`sheet`) a bottom sheet over its own backdrop. Either way it is portaled to `document.body`: the mobile sidebar
  * drawer moves with `transform`, which would make a `position: fixed` menu
@@ -57,6 +59,8 @@ export type SidebarMenuItem =
       mono?: boolean;
       /** A path (or a branch): cut at its left, where it differs least. */
       path?: boolean;
+      /** Depth in an outline (0 is the top): indents the label, which takes the icon's place too. */
+      level?: number;
       danger?: boolean;
       disabled?: boolean;
       /** Shown on the right of a disabled item, in place of its shortcut. */
@@ -151,8 +155,6 @@ const FILTER_SELECTOR = "[data-sidebar-menu-filter]";
 /** The control that takes focus when the menu or its body shows (the filter, a confirmation's Cancel, the sheet's for `focusCancel`). */
 const AUTOFOCUS_SELECTOR = "[data-sidebar-menu-autofocus]";
 const FOCUSABLE_SELECTOR = "button, input, textarea, select, a[href], [tabindex]";
-/** A row of the session tree (components/SessionTree.tsx), where most openers sit. */
-const ROW_SELECTOR = "[data-row-key]";
 
 export interface SidebarMenuViewport {
   left: number;
@@ -262,21 +264,12 @@ function isFocusable(element: HTMLElement): boolean {
 
 /**
  * Where focus goes back to when a menu closes: its opener, while it is on the
- * page and rendered. A tree row's ⋯ (a group's + and ⋯ too) shows only while
- * the row is hovered, selected, holds keyboard focus or has its menu open, so
- * once the menu has closed it can be display: none, and focus() on it would
- * do nothing: focus would fall to `<body>`. The first control of the opener's
- * row that can take focus (its main button, a group's toggle) does instead.
+ * page and rendered (not in a tab or view gone since). A tree row's ⋯ (a
+ * group's + and ⋯ too) stays laid out while the row does not show it, so it
+ * takes focus as any other, and keyboard focus shows it (app/sidebar.css).
  */
 export function menuFocusReturnTarget(opener: HTMLElement | null): HTMLElement | null {
-  if (!opener || !opener.isConnected) return null;
-  if (isRendered(opener)) return opener;
-  const row = opener.closest(ROW_SELECTOR);
-  if (!row) return null;
-  for (const control of Array.from(row.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))) {
-    if (control.tabIndex >= 0 && isFocusable(control)) return control;
-  }
-  return null;
+  return opener && opener.isConnected && isRendered(opener) ? opener : null;
 }
 
 function enabledItems(surface: HTMLElement): HTMLElement[] {
@@ -358,8 +351,9 @@ function stopReactPropagation(event: SyntheticEvent) {
   event.stopPropagation();
 }
 
+/** The browser's own menu shows on a field only (Paste, spelling). */
 function stopContextMenu(event: SyntheticEvent) {
-  event.preventDefault();
+  if (!isTextEntry(event.target as Element)) event.preventDefault();
   event.stopPropagation();
 }
 
@@ -416,6 +410,7 @@ function MenuItemButton({ item, onActivate }: { item: ActionItem; onActivate: Si
     choice ? "is-choice" : "",
     item.danger ? "is-danger" : "",
     item.checked ? "is-checked" : "",
+    item.level !== undefined ? "is-leveled" : "",
   ].filter(Boolean).join(" ");
   const labelClassName = ["sidebar-menu-label", item.mono ? "is-mono" : "", item.path ? "is-path" : ""].filter(Boolean).join(" ");
   let trailing: ReactNode = null;
@@ -437,12 +432,15 @@ function MenuItemButton({ item, onActivate }: { item: ActionItem; onActivate: Si
       title={item.title}
       data-sidebar-menu-item=""
       className={className}
+      style={item.level !== undefined ? { "--menu-item-level": item.level } as CSSProperties : undefined}
       onClick={(event) => onActivate(item, event.shiftKey)}
       onKeyDown={activateOnEnter(item, onActivate)}
     >
-      <span className="sidebar-menu-icon">
-        {choice ? (item.checked ? <CheckIcon size={13} /> : null) : item.icon}
-      </span>
+      {item.level === undefined && (
+        <span className="sidebar-menu-icon">
+          {choice ? (item.checked ? <CheckIcon size={13} /> : null) : item.icon}
+        </span>
+      )}
       <span className={labelClassName}>{item.path ? <span>{item.label}</span> : item.label}</span>
       {item.badge}
       {trailing}
@@ -610,6 +608,8 @@ export function SidebarMenu({
   }, []);
 
   const visible = open && portalTarget !== null && (sheet || anchor !== null);
+  // Android's Back closes the sheet, before the drawer under it.
+  useBackToClose(visible && sheet, () => onClose("escape"));
   const custom = hasCustomMenuBody(children);
   const anchorKey = anchor ? JSON.stringify(anchor) : "";
 
@@ -685,13 +685,7 @@ export function SidebarMenu({
     return () => {
       const active = document.activeElement;
       if (active && active !== document.body && !surface.contains(active)) return;
-      const target = menuFocusReturnTarget(opener);
-      if (!target) return;
-      target.focus({ preventScroll: true });
-      // Keyboard focus on the row's main button shows its actions again
-      // (:has(:focus-visible) in app/sidebar.css): the opener is back, so it
-      // takes focus, as if it had never been hidden.
-      if (opener && target !== opener && isRendered(opener)) opener.focus({ preventScroll: true });
+      menuFocusReturnTarget(opener)?.focus({ preventScroll: true });
     };
   }, [visible, sheet]);
 

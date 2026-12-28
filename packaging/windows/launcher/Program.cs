@@ -5,9 +5,7 @@
 //     └─ payload\node\node.exe pi-web.js    the npm package's launcher, unchanged
 //          └─ next-server                   in node's own kill-on-close job (libuv)
 //
-// It runs where it was unzipped: Windows has no signed bundle to keep intact,
-// so the server's write to its own .next (bin/rotate-preview-secrets.js)
-// needs only a folder the user can write to.
+// It runs where it was unzipped: Windows has no signed bundle to keep intact.
 //
 // .NET Framework 4.8 ships with Windows 10 and 11, so nothing else installs.
 
@@ -29,18 +27,19 @@ namespace PiWeb
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var app = new TrayApp();
-            if (app.Start()) Application.Run(app);
+            if (app.Start(Array.IndexOf(args, LoginItem.Argument) >= 0)) Application.Run(app);
         }
     }
 
     sealed class TrayApp : ApplicationContext
     {
         public const string AppName = "Pi Web";
+        const string ReleasesUrl = "https://github.com/agegr/pi-web/releases";
 
         readonly string appDir = Path.GetDirectoryName(Application.ExecutablePath);
         string port = Port.Initial;
@@ -49,7 +48,9 @@ namespace PiWeb
         Mutex single;
         NotifyIcon tray;
         ToolStripMenuItem remoteItem;
+        ToolStripMenuItem phoneItem;
         ToolStripMenuItem portItem;
+        /// Check for Updates, or once one is found, Download Pi Web <version>.
         ToolStripMenuItem updateItem;
         readonly List<ToolStripItem> remoteDetails = new List<ToolStripItem>();
         System.Windows.Forms.Timer updateTimer;
@@ -67,12 +68,21 @@ namespace PiWeb
         /// shows this, not the stored switch, so the user can always turn off
         /// what runs.
         bool serverRemote;
+        /// Whether the running server asks for the password: phone access
+        /// needs it.
+        bool serverProtected;
+        readonly PhoneAccess phone;
+
+        public TrayApp()
+        {
+            phone = new PhoneAccess(ui, Open, WriteLog, PhoneFailed);
+        }
 
         string Url { get { return "http://127.0.0.1:" + port; } }
 
         /// False when there is nothing to run: another copy serves the page,
         /// or the port is taken and the user chose.
-        public bool Start()
+        public bool Start(bool atLogin)
         {
             ui.CreateControl();
 
@@ -81,9 +91,10 @@ namespace PiWeb
             single = new Mutex(true, @"Local\io.github.agegr.pi-web", out first);
             if (!first)
             {
-                OpenUrl();
+                if (!atLogin) OpenUrl();
                 return false;
             }
+            LoginItem.Refresh();
 
             // Something already answers there: most often a Pi Web that runs
             // already (`npx @agegr/pi-web`, `pi-web`), so offer to open it.
@@ -106,20 +117,22 @@ namespace PiWeb
             BuildTray();
             try
             {
-                StartServer();
+                StartServer(!atLogin);
             }
             catch (Exception error)
             {
                 Fail(error.Message, false);
                 return false;
             }
-            StartUpdateChecks();
+            // At login the network may not be up yet, and a failed check
+            // waits a day for the next one.
+            StartUpdateChecks(atLogin ? 5 * 60 * 1000 : 5000);
             return true;
         }
 
         // MARK: Server
 
-        void StartServer()
+        void StartServer(bool opensPage)
         {
             var payload = Path.Combine(appDir, "payload");
             var nodeDir = Path.Combine(payload, "node");
@@ -154,24 +167,19 @@ namespace PiWeb
             };
             var env = info.EnvironmentVariables;
             env["PI_WEB_APP_PID"] = Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+            if (!opensPage) env["PI_WEB_NO_OPEN"] = "1";
             // The bundled Node comes last: a Node the user installed stays the
             // one their own projects get.
             env["PATH"] = (env["PATH"] ?? "") + ";" + nodeDir;
-            // The tray menu's switch alone decides where the server listens: a
+            // The tray menu's switches alone decide where the server listens
+            // and whether it asks for the password: a
             // PI_WEB_HOSTNAME or PI_WEB_PASSWORD this app inherited must not
-            // expose it while the switch is off.
-            // Nor does it listen on the network when pi-web cannot replace the
-            // preview secret its npm package ships with
-            // (bin/rotate-preview-secrets.js): anyone who knows that one gets
-            // past the password. Here that is a folder unzipped where the user
-            // cannot write.
-            var password = RemoteAccess.Enabled ? RemoteAccess.Password : null;
-            var next = Path.Combine(payload, "app", "node_modules", "@agegr", "pi-web", ".next");
-            var refused = password != null && !CanWrite(next);
-            if (refused) password = null;
+            // expose it while the switch is off. Phone access comes in through
+            // 127.0.0.1 and needs no more than that.
+            var password = RemoteAccess.Enabled || PhoneAccess.Enabled ? RemoteAccess.Password : null;
             if (password != null)
             {
-                env["PI_WEB_HOSTNAME"] = "0.0.0.0";
+                env["PI_WEB_HOSTNAME"] = RemoteAccess.Enabled ? "0.0.0.0" : "127.0.0.1";
                 env["PI_WEB_PASSWORD"] = password;
             }
             else
@@ -185,33 +193,29 @@ namespace PiWeb
             process.ErrorDataReceived += (sender, e) => WriteLog(e.Data);
             process.Exited += (sender, e) => ui.BeginInvoke(new Action(() => ServerExited(process)));
             process.Start();
-            KillWithThisApp(process);
+            job = KillOnCloseJob.Create(process, WriteLog);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             server = process;
-            serverRemote = password != null;
-            if (refused)
-                ui.BeginInvoke(new Action(() => Dialog.Show(L.T("remote.unavailableTitle"),
-                    L.T("remote.unavailableDetail"), L.T("button.ok"))));
+            serverProtected = password != null;
+            serverRemote = serverProtected && RemoteAccess.Enabled;
+            if (serverProtected && PhoneAccess.Enabled) StartPhone();
         }
 
-        /// Whether pi-web can rewrite its prerender manifest here, as it does
-        /// at each start: a file it may create in the folder, and the manifest
-        /// not read-only.
-        static bool CanWrite(string folder)
+        void PhoneFailed(string reason)
         {
-            try
+            Dialog.Show(L.T("phone.failed"), reason, L.T("button.ok"));
+        }
+
+        /// The server runs without it: a failure here is a line in the log,
+        /// and a dialog when the user `asked` for the page.
+        void StartPhone(bool asked = false)
+        {
+            try { phone.Start(Path.Combine(appDir, "payload"), port, Path.GetDirectoryName(logPath)); }
+            catch (Exception error) when (error is IOException || error is Win32Exception || error is InvalidOperationException)
             {
-                var manifest = Path.Combine(folder, "prerender-manifest.json");
-                if (File.Exists(manifest) && (File.GetAttributes(manifest) & FileAttributes.ReadOnly) != 0) return false;
-                var probe = Path.Combine(folder, ".pi-web-write-" + Process.GetCurrentProcess().Id);
-                File.WriteAllText(probe, "");
-                File.Delete(probe);
-                return true;
-            }
-            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
-            {
-                return false;
+                WriteLog("[Pi Web] phone access did not start: " + error.Message);
+                if (asked) PhoneFailed(error.Message);
             }
         }
 
@@ -226,46 +230,6 @@ namespace PiWeb
             }
         }
 
-        /// Puts node.exe in a kill-on-close job that only this app holds: when
-        /// the app ends, however it ends (Task Manager included), Windows
-        /// ends node.exe, and next-server goes with node's own job. Children
-        /// that node starts beyond that (the browser it opens) break away.
-        void KillWithThisApp(Process process)
-        {
-            job = Native.CreateJobObject(IntPtr.Zero, null);
-            if (job == IntPtr.Zero)
-            {
-                JobFailed("CreateJobObject");
-                return;
-            }
-            var limits = new Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-            limits.BasicLimitInformation.LimitFlags = Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                | Native.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-            var size = Marshal.SizeOf(typeof(Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
-            var buffer = Marshal.AllocHGlobal(size);
-            try
-            {
-                Marshal.StructureToPtr(limits, buffer, false);
-                if (!Native.SetInformationJobObject(job, Native.JobObjectExtendedLimitInformation, buffer, (uint)size))
-                    JobFailed("SetInformationJobObject");
-                else if (!Native.AssignProcessToJobObject(job, process.Handle))
-                    JobFailed("AssignProcessToJobObject");
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
-        }
-
-        /// The server still runs, and Quit still stops it; only an app that
-        /// ends without Quit (a crash, Task Manager) would leave it running.
-        /// Not reason enough to refuse to start, but worth a line in the log.
-        void JobFailed(string call)
-        {
-            WriteLog("[Pi Web] " + call + " failed (Windows error " + Marshal.GetLastWin32Error()
-                + "): node.exe is not tied to this app, and outlives it if the app ends without Quit.");
-        }
-
         /// Only the current server's own exit is news: one this app ended to
         /// restart or quit is not.
         void ServerExited(Process process)
@@ -278,32 +242,20 @@ namespace PiWeb
         /// SIGTERM to forward: pi-web's own `pi-web stop` ends the tree too.
         void StopServer()
         {
+            phone.Stop();
             var stopping = server;
             server = null;
-            if (stopping != null && !stopping.HasExited)
-            {
-                try
-                {
-                    stopping.Kill();
-                    stopping.WaitForExit(5000);
-                }
-                catch (InvalidOperationException) { }
-                catch (Win32Exception) { }
-            }
-            if (job != IntPtr.Zero)
-            {
-                Native.CloseHandle(job);
-                job = IntPtr.Zero;
-            }
+            KillOnCloseJob.End(stopping, ref job);
         }
 
-        /// A new address or password takes effect only in a new server.
-        void RestartServer()
+        /// A new address or password takes effect only in a new server. The
+        /// open pages reconnect by themselves, except at a new port.
+        void RestartServer(bool opensPage = false)
         {
             StopServer();
             try
             {
-                StartServer();
+                StartServer(opensPage);
             }
             catch (Exception error)
             {
@@ -322,13 +274,26 @@ namespace PiWeb
             menu.Items.Add(new ToolStripSeparator());
             remoteItem = new ToolStripMenuItem(L.T("remote.menu"), null, (s, e) => ToggleRemoteAccess());
             menu.Items.Add(remoteItem);
+            phoneItem = new ToolStripMenuItem(L.T("phone.menu"), null, (s, e) => TogglePhoneAccess());
+            menu.Items.Add(phoneItem);
             portItem = new ToolStripMenuItem("", null, (s, e) => ChangePort());
             menu.Items.Add(portItem);
+            var loginItem = new ToolStripMenuItem(L.T("login.menu"), null, (s, e) => ToggleLoginItem());
+            menu.Items.Add(loginItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(AppName + " " + UpdateCheck.Current, null, (s, e) => Open(ReleasesUrl));
+            updateItem = new ToolStripMenuItem(L.T("update.checkMenu"), null, (s, e) =>
+            {
+                if (updates.Available != null) OfferUpdate(updates.Available);
+                else CheckForUpdates();
+            });
+            menu.Items.Add(updateItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(L.T("menu.quit"), null, (s, e) => ExitThread());
             menu.Opening += (s, e) =>
             {
                 portItem.Text = L.T("port.menu", port);
+                loginItem.Checked = LoginItem.Enabled;
                 RefreshRemoteItems(menu);
                 UpdateSeen();
             };
@@ -344,22 +309,38 @@ namespace PiWeb
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) OpenUrl(); };
         }
 
-        /// The remote access lines follow the switch and the current network:
+        /// The remote access lines follow the switches and the current network:
         /// rebuilt each time the menu opens.
         void RefreshRemoteItems(ContextMenuStrip menu)
         {
             foreach (var item in remoteDetails) menu.Items.Remove(item);
             remoteDetails.Clear();
             remoteItem.Checked = serverRemote;
-            if (!serverRemote) return;
+            phoneItem.Checked = PhoneOn;
             var index = menu.Items.IndexOf(remoteItem);
-            foreach (var address in RemoteAccess.Addresses())
+            if (serverRemote)
             {
-                var url = "http://" + address + ":" + port;
-                remoteDetails.Add(new ToolStripMenuItem(L.T("remote.copy", url), null, (s, e) => Clipboard.SetText(url)));
+                foreach (var address in RemoteAccess.Addresses())
+                {
+                    var url = "http://" + address + ":" + port;
+                    InsertDetail(menu, ++index, L.T("remote.copy", url), () => Clipboard.SetText(url));
+                }
+                InsertDetail(menu, ++index, L.T("remote.changeMenu"), ChangePassword);
             }
-            remoteDetails.Add(new ToolStripMenuItem(L.T("remote.changeMenu"), null, (s, e) => ChangePassword()));
-            foreach (var item in remoteDetails) menu.Items.Insert(++index, item);
+            if (PhoneOn)
+            {
+                index = menu.Items.IndexOf(phoneItem);
+                InsertDetail(menu, ++index, L.T("phone.setup"), OpenPhoneSetup);
+                // One password for both: its item is there once.
+                if (!serverRemote) InsertDetail(menu, ++index, L.T("remote.changeMenu"), ChangePassword);
+            }
+        }
+
+        void InsertDetail(ContextMenuStrip menu, int index, string text, Action clicked)
+        {
+            var item = new ToolStripMenuItem(text, null, (s, e) => clicked());
+            remoteDetails.Add(item);
+            menu.Items.Insert(index, item);
         }
 
         void OpenUrl()
@@ -378,6 +359,12 @@ namespace PiWeb
             if (logPath != null) Process.Start("explorer.exe", "/select," + Quote(logPath));
         }
 
+        static void ToggleLoginItem()
+        {
+            try { LoginItem.Enabled = !LoginItem.Enabled; }
+            catch (Exception error) { Dialog.Show(L.T("login.failed"), error.Message, L.T("button.ok")); }
+        }
+
         // MARK: Remote access
 
         void ToggleRemoteAccess()
@@ -388,18 +375,44 @@ namespace PiWeb
                 RestartServer();
                 return;
             }
-            if (RemoteAccess.Password == null)
-            {
-                var password = PasswordDialog.Ask(L.T("remote.title"), L.T("remote.detail"), L.T("remote.turnOn"));
-                if (password == null) return;
-                RemoteAccess.Password = password;
-            }
-            else if (Dialog.Show(L.T("remote.title"), L.T("remote.detail"), L.T("remote.turnOn"), L.T("button.cancel")) != 0)
-            {
-                return;
-            }
+            if (!ConfirmAccess(L.T("remote.title"), L.T("remote.detail"))) return;
             RemoteAccess.Enabled = true;
             RestartServer();
+        }
+
+        /// Asks before turning access on, for a password too when there is none.
+        static bool ConfirmAccess(string title, string detail)
+        {
+            if (RemoteAccess.Password != null)
+                return Dialog.Show(title, detail, L.T("remote.turnOn"), L.T("button.cancel")) == 0;
+            var password = PasswordDialog.Ask(title, detail, L.T("remote.turnOn"));
+            if (password == null) return false;
+            RemoteAccess.SetFirstPassword(password);
+            return true;
+        }
+
+        /// On in the running server: the switch as it took effect.
+        bool PhoneOn { get { return PhoneAccess.Enabled && serverProtected; } }
+
+        void TogglePhoneAccess()
+        {
+            if (PhoneOn)
+            {
+                PhoneAccess.Enabled = false;
+                RestartServer();
+                return;
+            }
+            if (!ConfirmAccess(L.T("phone.title"), L.T("phone.detail"))) return;
+            PhoneAccess.Enabled = true;
+            RestartServer();
+            if (PhoneOn) OpenPhoneSetup();
+        }
+
+        /// Starts it again first, should it have ended on its own.
+        void OpenPhoneSetup()
+        {
+            if (!phone.IsRunning) StartPhone(true);
+            if (phone.IsRunning) phone.OpenSetup();
         }
 
         void ChangePassword()
@@ -416,35 +429,53 @@ namespace PiWeb
             if (chosen == null || chosen == port) return;
             Port.Stored = chosen;
             port = chosen;
-            RestartServer();
+            RestartServer(true);
         }
 
         // MARK: Updates
 
-        /// At start and once a day. The app does not replace itself (Windows
+        /// Soon after the start and once a day. The app does not replace itself (Windows
         /// keeps a running .exe locked): it downloads the new zip in the
         /// browser and says how to put it in place.
-        void StartUpdateChecks()
+        void StartUpdateChecks(int delay)
         {
-            updateTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            updateTimer = new System.Windows.Forms.Timer { Interval = delay };
             updateTimer.Tick += async (s, e) =>
             {
                 updateTimer.Interval = 24 * 60 * 60 * 1000;
-                var update = await updates.Latest();
+                AvailableUpdate update;
+                try { update = await updates.Latest(); }
+                catch (Exception) { return; }  // Nobody asked: try again tomorrow.
                 if (update != null && !quitting) UpdateAvailable(update);
             };
             updateTimer.Start();
         }
 
+        /// The user asked, so this check answers in a dialog whatever it finds.
+        async void CheckForUpdates()
+        {
+            updateItem.Text = L.T("update.checking");
+            updateItem.Enabled = false;
+            var failed = false;
+            try { await updates.Latest(); }
+            catch (Exception) { failed = true; }
+            if (quitting) return;
+            updateItem.Enabled = true;
+            // The daily check may have found one meanwhile.
+            if (updates.Available != null)
+            {
+                UpdateAvailable(updates.Available);
+                UpdateSeen();
+                OfferUpdate(updates.Available);
+                return;
+            }
+            updateItem.Text = L.T("update.checkMenu");
+            if (failed) Dialog.Show(L.T("update.checkFailed"), L.T("update.tryLater"), L.T("button.ok"));
+            else Dialog.Show(L.T("update.upToDate", UpdateCheck.Current), "", L.T("button.ok"));
+        }
+
         void UpdateAvailable(AvailableUpdate update)
         {
-            var menu = tray.ContextMenuStrip;
-            if (updateItem == null)
-            {
-                updateItem = new ToolStripMenuItem("", null, (s, e) => OfferUpdate(updates.Available));
-                menu.Items.Insert(0, updateItem);
-                menu.Items.Insert(1, new ToolStripSeparator());
-            }
             updateItem.Text = L.T("update.downloadMenu", update.Version);
             WriteLog("[Pi Web] Pi Web " + update.Version + " is available");
             // A red dot on the tray icon, not a dialog: nothing interrupts.
@@ -508,7 +539,6 @@ namespace PiWeb
 
         void OfferUpdate(AvailableUpdate update)
         {
-            if (update == null) return;
             var choice = Dialog.Show(L.T("update.title", update.Version), L.T("update.downloadDetail"),
                 L.T("update.download"), L.T("update.later"));
             if (choice == 0) Open(update.Url);
@@ -518,6 +548,7 @@ namespace PiWeb
 
         void Fail(string message, bool withLog)
         {
+            phone.Stop();  // Now, not once the user has answered.
             var detail = message;
             if (withLog)
             {
@@ -562,6 +593,9 @@ namespace PiWeb
         static readonly Regex Line = new Regex("^\"((?:[^\"\\\\]|\\\\.)*)\"\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\";\\s*$");
         static readonly Dictionary<string, string> table = Load();
 
+        /// The table of the language in use, for the phone access page.
+        public static string File { get { return FileOf(Pick(CultureInfo.CurrentUICulture)); } }
+
         public static string T(string key, params string[] args)
         {
             string format;
@@ -572,19 +606,23 @@ namespace PiWeb
 
         static Dictionary<string, string> Load()
         {
-            var dir = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "payload", "locales");
             var result = new Dictionary<string, string>();
             foreach (var lang in new[] { "en", Pick(CultureInfo.CurrentUICulture) })
             {
-                var file = Path.Combine(dir, lang + ".lproj", "Localizable.strings");
-                if (!File.Exists(file)) continue;
-                foreach (var line in File.ReadAllLines(file, Encoding.UTF8))
+                var file = FileOf(lang);
+                if (!System.IO.File.Exists(file)) continue;
+                foreach (var line in System.IO.File.ReadAllLines(file, Encoding.UTF8))
                 {
                     var match = Line.Match(line);
                     if (match.Success) result[Unescape(match.Groups[1].Value)] = Unescape(match.Groups[2].Value);
                 }
             }
             return result;
+        }
+
+        static string FileOf(string lang)
+        {
+            return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "payload", "locales", lang + ".lproj", "Localizable.strings");
         }
 
         static string Unescape(string text)
@@ -659,7 +697,7 @@ namespace PiWeb
                 Font = new Font(form.Font.FontFamily, form.Font.Size * 1.2f, FontStyle.Bold),
                 Margin = new Padding(0, 0, 0, 8),
             });
-            layout.Controls.Add(new Label { Text = text, AutoSize = true, MaximumSize = new Size(440, 0) });
+            if (text != "") layout.Controls.Add(new Label { Text = text, AutoSize = true, MaximumSize = new Size(440, 0) });
             form.Controls.Add(layout);
             return layout;
         }
@@ -703,6 +741,73 @@ namespace PiWeb
         public static void Cue(TextBox box, string text)
         {
             box.HandleCreated += (s, e) => Native.SendMessage(box.Handle, Native.EM_SETCUEBANNER, (IntPtr)1, text);
+        }
+    }
+
+    /// Ties a node.exe to this app: a kill-on-close job that only this app
+    /// holds. When the app ends, however it ends (Task Manager included),
+    /// Windows ends node.exe, and what node started (next-server,
+    /// easytier-core) goes with node's own job. Children that break away from
+    /// that one (the browser it opens) stay.
+    static class KillOnCloseJob
+    {
+        public static IntPtr Create(Process process, Action<string> log)
+        {
+            var job = Native.CreateJobObject(IntPtr.Zero, null);
+            if (job == IntPtr.Zero)
+            {
+                Failed("CreateJobObject", log);
+                return job;
+            }
+            var limits = new Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            limits.BasicLimitInformation.LimitFlags = Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | Native.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            var size = Marshal.SizeOf(typeof(Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            var buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                Marshal.StructureToPtr(limits, buffer, false);
+                if (!Native.SetInformationJobObject(job, Native.JobObjectExtendedLimitInformation, buffer, (uint)size))
+                    Failed("SetInformationJobObject", log);
+                else if (!Native.AssignProcessToJobObject(job, process.Handle))
+                    Failed("AssignProcessToJobObject", log);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+            return job;
+        }
+
+        /// The process still runs, and Quit still stops it; only an app that
+        /// ends without Quit (a crash, Task Manager) would leave it running.
+        /// Not reason enough to refuse to start, but worth a line in the log.
+        static void Failed(string call, Action<string> log)
+        {
+            log("[Pi Web] " + call + " failed (Windows error " + Marshal.GetLastWin32Error()
+                + "): node.exe is not tied to this app, and outlives it if the app ends without Quit.");
+        }
+
+        public static void End(Process process, ref IntPtr job)
+        {
+            if (process != null)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                    {
+                        process.Kill();
+                        process.WaitForExit(5000);
+                    }
+                }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception) { }
+            }
+            if (job != IntPtr.Zero)
+            {
+                Native.CloseHandle(job);
+                job = IntPtr.Zero;
+            }
         }
     }
 

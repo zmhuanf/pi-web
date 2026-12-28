@@ -18,7 +18,7 @@ import { skillExpansionToCommand } from "./slash-display";
 import { sessionReferencesAsMentions } from "./session-reference-block";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
 import { resolveProject, type ProjectInfo } from "./worktree";
-import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
+import { readSubagentParentSessionId, readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
 import { readSideRelation } from "./side-session";
 import { checkSessionMembership, listSessionsIncremental, scanSessionFileInfo, type ScannedSessionInfo } from "./session-list-scanner";
 import { SESSION_ID_PATTERN } from "./session-ui-state-shared";
@@ -160,6 +160,20 @@ function readSessionRelationEntries(filePath: string): SessionEntry[] {
     ...prefixEntries,
     ...parseSessionEntries(readBoundedTailLines(filePath, SESSION_RESULT_MAX_BYTES)),
   ];
+}
+
+/**
+ * A session file's header, and the session it hangs under when it is a subagent's or a side
+ * chat's. Reads two lines, not the file: pi-web writes the entry that names the parent right after
+ * the header. A subagent's holds its prompt too, so that line is read whole however long it is.
+ */
+export function readSessionHead(filePath: string): { header: SessionHeader; familyParentId: string | null } | null {
+  const [header, ...entries] = parseSessionEntries(
+    readBoundedLines(filePath, Number.POSITIVE_INFINITY, SESSION_RELATION_MAX_LINES),
+  ) as [SessionHeader | undefined, ...SessionEntry[]];
+  if (header?.type !== "session" || typeof header.id !== "string") return null;
+  const familyParentId = readSubagentParentSessionId(entries) ?? readSideRelation(entries)?.parentSessionId ?? null;
+  return { header, familyParentId };
 }
 
 export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise<SessionInfo[]> {
@@ -792,6 +806,8 @@ export interface BuildSessionContextOptions {
   deferUploads?: boolean;
   tail?: number;
   excludeLeaf?: boolean;
+  /** An older entry on the branch the page must reach (a search hit): `tail` counts from it. */
+  through?: string;
   /** Session id used to build lazy URLs for historical images. */
   sessionId?: string;
 }
@@ -801,11 +817,11 @@ export function buildSessionContext(
   leafId?: string | null,
   options: BuildSessionContextOptions = {},
 ): SessionContext {
-  const { tail, excludeLeaf } = options;
+  const { tail, excludeLeaf, through } = options;
   // History pages retain the original branch order, including compacted messages.
   // SDK context filtering can drop a page's messages when firstKeptEntryId is outside it.
   const sliced = leafId === null ? [] : sliceActiveBranch(
-    entries, leafId ?? null, tail && tail > 0 ? tail : entries.length, excludeLeaf,
+    entries, leafId ?? null, tail && tail > 0 ? tail : entries.length, excludeLeaf, through,
   );
   const hasMore = Boolean(tail && tail > 0 && sliced[0]?.parentId);
   const turnsBefore = hasMore ? countTurnsBefore(entries, sliced) : 0;
@@ -921,6 +937,7 @@ export function sliceActiveBranch(
   leafId: string | null,
   tail: number,
   excludeLeaf = false,
+  through?: string,
 ): readonly SessionEntry[] {
   if (tail <= 0) return entries;
   const byId = new Map<string, SessionEntry>();
@@ -935,17 +952,35 @@ export function sliceActiveBranch(
   let current: SessionEntry | undefined = leaf;
   let visible = 0;
   const rawCap = rawWindowCap(tail);
+  // With `through`, the page goes down to that entry whatever its size, and the window counts from there.
+  let reached = !through;
+  let windowStart = 0;
   while (current) {
+    if (current.id === through) {
+      reached = true;
+      visible = 0;
+      windowStart = chain.length;
+    }
     chain.push(current);
     if (countsTowardTail(current)) visible++;
     // Never between an empty reply and what it answers: getBlankExchanges() reads the two together.
     const splitsExchange = current.type === "message" && isEmptyReply(current.message as AgentMessage);
-    if ((visible >= tail || chain.length >= rawCap) && !splitsExchange) break;
+    if (reached && (visible >= tail || chain.length - windowStart >= rawCap) && !splitsExchange) break;
     current = current.parentId ? byId.get(current.parentId) : undefined;
   }
   chain.reverse();
   return chain;
 }
+/** Whether `entryId` is `fromId` or one of its ancestors. */
+export function branchHolds(entries: readonly SessionEntry[], fromId: string | null, entryId: string): boolean {
+  const parents = new Map<string, string | null>();
+  for (const e of entries) parents.set(e.id, e.parentId);
+  for (let id = fromId; id; id = parents.get(id) ?? null) {
+    if (id === entryId) return true;
+  }
+  return false;
+}
+
 function parseEntryTimestamp(timestamp: string): number | undefined {
   const parsed = Date.parse(timestamp);
   return Number.isNaN(parsed) ? undefined : parsed;

@@ -11,7 +11,7 @@ import { isHiddenCustomMessage } from "@/lib/message-display";
 import { loadMinimapPreviewLocked, saveMinimapPreviewLocked } from "@/lib/minimap-preview-lock";
 import type { AgentMessage, CustomMessage } from "@/lib/types";
 import { useI18n } from "@/hooks/useI18n";
-import { useMathPlugins } from "@/hooks/useMathPlugins";
+import { useLazyMarkdownPlugins } from "@/hooks/useLazyMarkdownPlugins";
 import { getUserPreview, useTurnNavigation, type NodeInfo } from "@/hooks/useTurnNavigation";
 import styles from "./ChatMinimap.module.css";
 import { LockToggle } from "./LockToggle";
@@ -153,7 +153,7 @@ export const AssistantOutline = memo(function AssistantOutline({
   onAnswerClick?: () => void;
 }) {
   const normalizedMarkdown = useMemo(() => normalizeDisplayMath(markdown), [markdown]);
-  const rehypePlugins = useMathPlugins(previewRehypePlugins);
+  const rehypePlugins = useLazyMarkdownPlugins(previewRehypePlugins);
   if (!markdown) return null;
   return (
     <div className={styles.outline}>
@@ -507,17 +507,31 @@ export const ChatMinimap = memo(function ChatMinimap({
   const nearestNode = mouseYRatio === null ? null : findNearestNode(mouseYRatio);
   const nearestNodeIndex = nearestNode?.index ?? null;
 
-  useEffect(() => {
-    if (!minimapHovered || nearestNodeIndex === null) return;
+  const centerPreviewOn = useCallback((nodeIndex: number | null) => {
     const previewBox = previewBoxRef.current;
     const previewItem = previewBox?.querySelector<HTMLElement>(
-      `[data-turn-index="${nearestNodeIndex}"]`,
+      `[data-turn-index="${nodeIndex}"]`,
     );
     if (!previewBox || !previewItem) return;
     const targetTop = previewItem.offsetTop
       - (previewBox.clientHeight - previewItem.offsetHeight) / 2;
     previewBox.scrollTop = Math.max(0, targetTop);
-  }, [allNodes, minimapHovered, nearestNodeIndex]);
+  }, []);
+
+  // The preview opens at the turn being read. A rail its nodes do not fill has none
+  // under the pointer below the last one, and the list stood at its first turn (#2244).
+  // Only on opening: the reading turn moves with every jump and while a reply streams.
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+  useEffect(() => {
+    if (minimapHovered) centerPreviewOn(activeIndexRef.current);
+  }, [centerPreviewOn, minimapHovered]);
+
+  // Not on every measuring of the turns, several a second while a reply streams: the
+  // list went back to this turn under a reader scrolling it.
+  useEffect(() => {
+    if (minimapHovered && nearestNodeIndex !== null) centerPreviewOn(nearestNodeIndex);
+  }, [centerPreviewOn, minimapHovered, nearestNodeIndex]);
 
   if (!visible) return null;
 
@@ -641,7 +655,7 @@ export const ChatMinimap = memo(function ChatMinimap({
           <ChatMinimapTurnsList
             nodes={allNodes}
             turnsBefore={turnsBefore}
-            activeIndex={nearestNodeIndex}
+            activeIndex={nearestNodeIndex ?? activeIndex}
             // The chat's top sentinel pages the older history in.
             onEarlier={() => scrollContainer.current?.scrollTo({ top: 0, behavior: "smooth" })}
             onSelectTurn={(node) => scrollToNode(node, "smooth")}
